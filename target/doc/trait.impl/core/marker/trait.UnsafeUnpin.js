@@ -1,9 +1,0 @@
-(function() {
-    var implementors = Object.fromEntries([["left_right",[["impl&lt;'rh, T&gt; UnsafeUnpin for <a class=\"struct\" href=\"left_right/struct.ReadGuard.html\" title=\"struct left_right::ReadGuard\">ReadGuard</a>&lt;'rh, T&gt;<div class=\"where\">where\n    T: ?<a class=\"trait\" href=\"https://doc.rust-lang.org/1.90.0/core/marker/trait.Sized.html\" title=\"trait core::marker::Sized\">Sized</a>,</div>",1,["left_right::read::guard::ReadGuard"]],["impl&lt;T&gt; UnsafeUnpin for <a class=\"struct\" href=\"left_right/struct.ReadHandle.html\" title=\"struct left_right::ReadHandle\">ReadHandle</a>&lt;T&gt;",1,["left_right::read::ReadHandle"]],["impl&lt;T&gt; UnsafeUnpin for <a class=\"struct\" href=\"left_right/struct.ReadHandleFactory.html\" title=\"struct left_right::ReadHandleFactory\">ReadHandleFactory</a>&lt;T&gt;",1,["left_right::read::factory::ReadHandleFactory"]],["impl&lt;T, D&gt; UnsafeUnpin for <a class=\"struct\" href=\"left_right/aliasing/struct.Aliased.html\" title=\"struct left_right::aliasing::Aliased\">Aliased</a>&lt;T, D&gt;<div class=\"where\">where\n    T: UnsafeUnpin,</div>",1,["left_right::aliasing::Aliased"]],["impl&lt;T, O&gt; UnsafeUnpin for <a class=\"struct\" href=\"left_right/struct.Taken.html\" title=\"struct left_right::Taken\">Taken</a>&lt;T, O&gt;",1,["left_right::write::Taken"]],["impl&lt;T, O&gt; UnsafeUnpin for <a class=\"struct\" href=\"left_right/struct.WriteHandle.html\" title=\"struct left_right::WriteHandle\">WriteHandle</a>&lt;T, O&gt;",1,["left_right::write::WriteHandle"]]]]]);
-    if (window.register_implementors) {
-        window.register_implementors(implementors);
-    } else {
-        window.pending_implementors = implementors;
-    }
-})()
-//{"start":57,"fragment_lengths":[1488]}

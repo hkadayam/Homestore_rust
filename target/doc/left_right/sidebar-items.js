@@ -1,1 +1,0 @@
-window.SIDEBAR_ITEMS = {"fn":["new","new_from_empty"],"mod":["aliasing"],"struct":["ReadGuard","ReadHandle","ReadHandleFactory","Taken","WriteHandle"],"trait":["Absorb"]};

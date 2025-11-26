@@ -1,0 +1,1 @@
+{"rustc":11539227232517601858,"features":"[\"simd\"]","target":1559088092588622537,"profile":17504242664759948721,"path":3829560315829490608,"deps":[],"local":[{"CheckDepInfo":{"dep_info":"release/.fingerprint/zerocopy-f4551f7a13f748cf/dep-build-script-build-script-build"}}],"rustflags":[],"metadata":17638429449612405262,"config":2202906307356721367,"compile_kind":0}

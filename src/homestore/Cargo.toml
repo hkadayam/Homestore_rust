@@ -1,0 +1,33 @@
+[package]
+name = "homestore_rust"
+version = "0.1.0"
+edition = "2021"
+authors = ["Harihara Kadayam"]
+license = "Apache-2.0"
+description = "Rust implementation of HomeStore device management"
+readme = "README.md"
+
+[dependencies]
+tokio = { version = "1.35", features = ["full"] }
+libc = "0.2"
+once_cell = "1.19"
+sisl_rust = { path = "./sisl" }
+aligned-vec = "0.6"
+uuid = { version = "1.18.1", features = ["v4"] }
+log = "0.4"
+iomanager = { path = "../iomanager" }
+parking_lot = "0.12"
+crossbeam = { workspace = true }
+async-trait = "0.1"
+smallvec = "1.15.1"
+
+# io_uring is only available on Linux
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio-uring = "0.4"
+
+[dev-dependencies]
+tokio-test = "0.4"
+
+[lib]
+name = "homestore_rust"
+path = "lib.rs"

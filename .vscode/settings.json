@@ -1,0 +1,16 @@
+{
+  // Global format on save OFF; enable only for Rust to avoid surprises in other langs.
+  "editor.formatOnSave": false,
+  "[rust]": {
+    "editor.formatOnSave": true,
+    "editor.defaultFormatter": "rust-lang.rust-analyzer"
+  },
+  // Use nightly rustfmt since rustfmt.toml has unstable_features = true
+  "rust-analyzer.rustfmt.extraArgs": ["+nightly"],
+  // Optional: run clippy diagnostics on save for deeper checks (can disable if slow)
+  "rust-analyzer.checkOnSave.command": "clippy",
+  // Speed: limit proc-macro server logging noise
+  "rust-analyzer.procMacro.enable": true,
+  // Show rustfmt errors in editor if misformatted
+  "rust-analyzer.rustfmt.rangeFormatting.enable": true
+}

@@ -1,0 +1,1 @@
+{"rustc":11539227232517601858,"features":"[\"alloc\", \"std\"]","target":7109752275009090706,"profile":8987646332441898785,"path":435398258970255212,"deps":[],"local":[{"CheckDepInfo":{"dep_info":"debug/.fingerprint/futures-task-86e307c4f850d11c/dep-lib-futures_task"}}],"rustflags":[],"metadata":14276283763424674291,"config":2202906307356721367,"compile_kind":0}

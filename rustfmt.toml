@@ -1,0 +1,58 @@
+# Rust formatting configuration for Homestore_rust workspace
+# Adjust values as codebase evolves; run `cargo fmt` to apply.
+
+# Line width target
+max_width = 120
+
+# Edition (inferred, but explicit for clarity)
+edition = "2021"
+
+# Control heuristics for breaking code; 'Max' favors more compact formatting
+# 'Max' aggressively compacts code when it fits within line width
+use_small_heuristics = "Max"
+
+# Group imports: standard, external crates, and internal modules separately
+group_imports = "StdExternalCrate"
+
+# Granularity: keep one import per crate root; avoids overly merged trees
+imports_granularity = "Crate"
+
+# Reorder imports deterministically (true by default, restated for clarity)
+reorder_imports = true
+
+# Wrap long doc and regular comments
+wrap_comments = true
+
+# Set comment width (defaults to max_width if not set)
+comment_width = 100
+
+# Normalize doc attributes (converts //! and /** */ consistently)
+normalize_doc_attributes = true
+
+# Preserve block indent style for chained method calls
+chain_width = 100
+
+# Format macro bodies (avoids style drift inside macro invocations)
+format_macro_bodies = true
+
+# Force Unix newlines for cross-platform consistency
+newline_style = "Unix"
+
+# Unstable features (requires nightly rustfmt)
+unstable_features = true
+fn_single_line = true
+
+# Allow packing function/macro arguments on fewer lines instead of one-per-line
+fn_params_layout = "Compressed"
+
+# Set function call width to allow longer lines for function parameters
+fn_call_width = 120
+
+# Allow compressing macro invocations and function calls to use fewer lines
+overflow_delimited_expr = true
+
+# Report any skipped files (helps detect configuration issues)
+error_on_unformatted = true
+
+# Ignore generated code paths if needed (add patterns below)
+# ignore = ["src/generated/*"]

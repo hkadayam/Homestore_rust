@@ -1,0 +1,158 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="A concurrency primitive for high concurrency reads over a single-writer data structure."><title>left_right - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2" crossorigin href="../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../static.files/rustdoc-aa0817cf.css"><meta name="rustdoc-vars" data-root-path="../" data-static-root-path="../static.files/" data-current-crate="left_right" data-themes="" data-resource-suffix="" data-rustdoc-version="1.90.0 (1159e78c4 2025-09-14)" data-channel="1.90.0" data-search-js="search-fa3e91e5.js" data-settings-js="settings-5514c975.js" ><script src="../static.files/storage-68b7e25d.js"></script><script defer src="../crates.js"></script><script defer src="../static.files/main-eebb9057.js"></script><noscript><link rel="stylesheet" href="../static.files/noscript-32bb7600.css"></noscript><link rel="alternate icon" type="image/png" href="../static.files/favicon-32x32-6580c154.png"><link rel="icon" type="image/svg+xml" href="../static.files/favicon-044be391.svg"></head><body class="rustdoc mod crate"><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="mobile-topbar"><button class="sidebar-menu-toggle" title="show sidebar"></button></nav><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../left_right/index.html">left_<wbr>right</a><span class="version">0.11.6</span></h2></div><div class="sidebar-elems"><ul class="block"><li><a id="all-types" href="all.html">All Items</a></li></ul><section id="rustdoc-toc"><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#trade-offs" title="Trade-offs">Trade-offs</a></li><li><a href="#how-does-it-work" title="How does it work?">How does it work?</a></li><li><a href="#how-do-i-use-it" title="How do I use it?">How do I use it?</a></li></ul><h3><a href="#modules">Crate Items</a></h3><ul class="block"><li><a href="#modules" title="Modules">Modules</a></li><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#traits" title="Traits">Traits</a></li><li><a href="#functions" title="Functions">Functions</a></li></ul></section><div id="rustdoc-modnav"></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><rustdoc-search></rustdoc-search><section id="main-content" class="content"><div class="main-heading"><h1>Crate <span>left_right</span><button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../src/left_right/lib.rs.html#1-300">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>A concurrency primitive for high concurrency reads over a single-writer data structure.</p>
+<p>The primitive keeps two copies of the backing data structure, one that is accessed by readers,
+and one that is accessed by the (single) writer. This enables all reads to proceed in parallel
+with minimal coordination, and shifts the coordination overhead to the writer. In the absence
+of writes, reads scale linearly with the number of cores.</p>
+<p>When the writer wishes to expose new changes to the datastructure (see
+<a href="struct.WriteHandle.html#method.publish" title="method left_right::WriteHandle::publish"><code>WriteHandle::publish</code></a>), it “flips” the two copies so that subsequent reads go to the old
+“write side”, and future writers go to the old “read side”. This process does cause two cache
+line invalidations for the readers, but does not stop them from making progress (i.e., reads
+are wait-free).</p>
+<p>In order to keep both copies up to date, left-right keeps an operational log (“oplog”) of all
+the modifications to the data structure, which it uses to bring the old read data up to date
+with the latest writes on a flip. Since there are two copies of the data, each oplog entry is
+applied twice: once to the write copy and again to the (stale) read copy.</p>
+<h2 id="trade-offs"><a class="doc-anchor" href="#trade-offs">§</a>Trade-offs</h2>
+<p>Few concurrency wins come for free, and this one is no exception. The drawbacks of this
+primitive are:</p>
+<ul>
+<li><strong>Increased memory use</strong>: since we keep two copies of the backing data structure, we are
+effectively doubling the memory use of the underlying data. With some clever de-duplication,
+this cost can be ameliorated to some degree, but it’s something to be aware of. Furthermore,
+if writers only call <code>publish</code> infrequently despite adding many writes to the operational
+log, the operational log itself may grow quite large, which adds additional overhead.</li>
+<li><strong>Deterministic operations</strong>: as the entries in the operational log are applied twice, once
+to each copy of the data, it is essential that the operations are deterministic. If they are
+not, the two copies will no longer mirror one another, and will continue to diverge over
+time.</li>
+<li><strong>Single writer</strong>: left-right only supports a single writer. To have multiple writers, you
+need to ensure exclusive access to the <a href="struct.WriteHandle.html" title="struct left_right::WriteHandle"><code>WriteHandle</code></a> through something like a
+<a href="https://doc.rust-lang.org/1.90.0/std/sync/poison/mutex/struct.Mutex.html" title="struct std::sync::poison::mutex::Mutex"><code>Mutex</code></a>.</li>
+<li><strong>Slow writes</strong>: Writes through left-right are slower than they would be directly against
+the backing datastructure. This is both because they have to go through the operational log,
+and because they must each be applied twice.</li>
+</ul>
+<h2 id="how-does-it-work"><a class="doc-anchor" href="#how-does-it-work">§</a>How does it work?</h2>
+<p>Take a look at <a href="https://www.youtube.com/watch?v=eLNAMEoKAAc">this YouTube video</a> which goes
+through the basic concurrency algorithm, as well as the initial development of this library.
+Alternatively, there’s a shorter (but also less complete) description in <a href="https://www.youtube.com/watch?v=s19G6n0UjsM&amp;t=1994">this
+talk</a>.</p>
+<p>At a glance, left-right is implemented using two regular <code>T</code>s, an operational log, epoch
+counting, and some pointer magic. There is a single pointer through which all readers go. It
+points to a <code>T</code> that the readers access in order to read data. Every time a read has accessed
+the pointer, they increment a local epoch counter, and they update it again when they have
+finished the read. When a write occurs, the writer updates the other <code>T</code> (for which there are
+no readers), and also stores a copy of the change in a log. When <a href="struct.WriteHandle.html#method.publish" title="method left_right::WriteHandle::publish"><code>WriteHandle::publish</code></a> is
+called, the writer, atomically swaps the reader pointer to point to the other <code>T</code>. It then
+waits for the epochs of all current readers to change, and then replays the operational log to
+bring the stale copy up to date.</p>
+<p>The design resembles this <a href="https://hal.archives-ouvertes.fr/hal-01207881/document">left-right concurrency
+scheme</a> from 2015, though I am not
+aware of any follow-up to that work.</p>
+<h2 id="how-do-i-use-it"><a class="doc-anchor" href="#how-do-i-use-it">§</a>How do I use it?</h2>
+<p>If you just want a data structure for fast reads, you likely want to use a crate that <em>uses</em>
+this crate, like <a href="https://docs.rs/evmap/"><code>evmap</code></a>. If you want to develop such a crate
+yourself, here’s what you do:</p>
+
+<div class="example-wrap"><pre class="rust rust-example-rendered"><code><span class="kw">use </span>left_right::{Absorb, ReadHandle, WriteHandle};
+
+<span class="comment">// First, define an operational log type.
+// For most real-world use-cases, this will be an `enum`, but we'll keep it simple:
+</span><span class="kw">struct </span>CounterAddOp(i32);
+
+<span class="comment">// Then, implement the unsafe `Absorb` trait for your data structure type,
+// and provide the oplog type as the generic argument.
+// You can read this as "`i32` can absorb changes of type `CounterAddOp`".
+</span><span class="kw">impl </span>Absorb&lt;CounterAddOp&gt; <span class="kw">for </span>i32 {
+    <span class="comment">// See the documentation of `Absorb::absorb_first`.
+    //
+    // Essentially, this is where you define what applying
+    // the oplog type to the datastructure does.
+    </span><span class="kw">fn </span>absorb_first(<span class="kw-2">&amp;mut </span><span class="self">self</span>, operation: <span class="kw-2">&amp;mut </span>CounterAddOp, <span class="kw">_</span>: <span class="kw-2">&amp;</span><span class="self">Self</span>) {
+        <span class="kw-2">*</span><span class="self">self </span>+= operation.<span class="number">0</span>;
+    }
+
+    <span class="comment">// See the documentation of `Absorb::absorb_second`.
+    //
+    // This may or may not be the same as `absorb_first`,
+    // depending on whether or not you de-duplicate values
+    // across the two copies of your data structure.
+    </span><span class="kw">fn </span>absorb_second(<span class="kw-2">&amp;mut </span><span class="self">self</span>, operation: CounterAddOp, <span class="kw">_</span>: <span class="kw-2">&amp;</span><span class="self">Self</span>) {
+        <span class="kw-2">*</span><span class="self">self </span>+= operation.<span class="number">0</span>;
+    }
+
+    <span class="comment">// See the documentation of `Absorb::drop_first`.
+    </span><span class="kw">fn </span>drop_first(<span class="self">self</span>: Box&lt;<span class="self">Self</span>&gt;) {}
+
+    <span class="kw">fn </span>sync_with(<span class="kw-2">&amp;mut </span><span class="self">self</span>, first: <span class="kw-2">&amp;</span><span class="self">Self</span>) {
+        <span class="kw-2">*</span><span class="self">self </span>= <span class="kw-2">*</span>first
+    }
+}
+
+<span class="comment">// Now, you can construct a new left-right over an instance of your data structure.
+// This will give you a `WriteHandle` that accepts writes in the form of oplog entries,
+// and a (cloneable) `ReadHandle` that gives you `&amp;` access to the data structure.
+</span><span class="kw">let </span>(write, read) = left_right::new::&lt;i32, CounterAddOp&gt;();
+
+<span class="comment">// You will likely want to embed these handles in your own types so that you can
+// provide more ergonomic methods for performing operations on your type.
+</span><span class="kw">struct </span>Counter(WriteHandle&lt;i32, CounterAddOp&gt;);
+<span class="kw">impl </span>Counter {
+    <span class="comment">// The methods on you write handle type will likely all just add to the operational log.
+    </span><span class="kw">pub fn </span>add(<span class="kw-2">&amp;mut </span><span class="self">self</span>, i: i32) {
+        <span class="self">self</span>.<span class="number">0</span>.append(CounterAddOp(i));
+    }
+
+    <span class="comment">// You should also provide a method for exposing the results of any pending operations.
+    //
+    // Until this is called, any writes made since the last call to `publish` will not be
+    // visible to readers. See `WriteHandle::publish` for more details. Make sure to call
+    // this out in _your_ documentation as well, so that your users will be aware of this
+    // "weird" behavior.
+    </span><span class="kw">pub fn </span>publish(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
+        <span class="self">self</span>.<span class="number">0</span>.publish();
+    }
+}
+
+<span class="comment">// Similarly, for reads:
+</span><span class="attr">#[derive(Clone)]
+</span><span class="kw">struct </span>CountReader(ReadHandle&lt;i32&gt;);
+<span class="kw">impl </span>CountReader {
+    <span class="kw">pub fn </span>get(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; i32 {
+        <span class="comment">// The `ReadHandle` itself does not allow you to access the underlying data.
+        // Instead, you must first "enter" the data structure. This is similar to
+        // taking a `Mutex`, except that no lock is actually taken. When you enter,
+        // you are given back a guard, which gives you shared access (through the
+        // `Deref` trait) to the "read copy" of the data structure.
+        //
+        // Note that `enter` may yield `None`, which implies that the `WriteHandle`
+        // was dropped, and took the backing data down with it.
+        //
+        // Note also that for as long as the guard lives, a writer that tries to
+        // call `WriteHandle::publish` will be blocked from making progress.
+        </span><span class="self">self</span>.<span class="number">0</span>.enter().map(|guard| <span class="kw-2">*</span>guard).unwrap_or(<span class="number">0</span>)
+    }
+}
+
+<span class="comment">// These wrapper types are likely what you'll give out to your consumers.
+</span><span class="kw">let </span>(<span class="kw-2">mut </span>w, r) = (Counter(write), CountReader(read));
+
+<span class="comment">// They can then use the type fairly ergonomically:
+</span><span class="macro">assert_eq!</span>(r.get(), <span class="number">0</span>);
+w.add(<span class="number">1</span>);
+<span class="comment">// no call to publish, so read side remains the same:
+</span><span class="macro">assert_eq!</span>(r.get(), <span class="number">0</span>);
+w.publish();
+<span class="macro">assert_eq!</span>(r.get(), <span class="number">1</span>);
+drop(w);
+<span class="comment">// writer dropped data, so reads yield fallback value:
+</span><span class="macro">assert_eq!</span>(r.get(), <span class="number">0</span>);</code></pre></div>
+<p>One additional noteworthy detail: much like with <code>Mutex</code>, <code>RwLock</code>, and <code>RefCell</code> from the
+standard library, the values you dereference out of a <code>ReadGuard</code> are tied to the lifetime of
+that <code>ReadGuard</code>. This can make it awkward to write ergonomic methods on the read handle that
+return references into the underlying data, and may tempt you to clone the data out or take a
+closure instead. Instead, consider using <a href="struct.ReadGuard.html#method.map" title="associated function left_right::ReadGuard::map"><code>ReadGuard::map</code></a> and <a href="struct.ReadGuard.html#method.try_map" title="associated function left_right::ReadGuard::try_map"><code>ReadGuard::try_map</code></a>, which
+(like <code>RefCell</code>’s <a href="https://doc.rust-lang.org/1.90.0/core/cell/struct.Ref.html#method.map" title="associated function core::cell::Ref::map"><code>Ref::map</code></a>) allow you to provide a guarded reference
+deeper into your data structure.</p>
+</div></details><h2 id="modules" class="section-header">Modules<a href="#modules" class="anchor">§</a></h2><dl class="item-table"><dt><a class="mod" href="aliasing/index.html" title="mod left_right::aliasing">aliasing</a></dt><dd>Types that aid in aliasing values across the two left-right data copies.</dd></dl><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.ReadGuard.html" title="struct left_right::ReadGuard">Read<wbr>Guard</a></dt><dd>A guard wrapping a live reference into a left-right protected <code>T</code>.</dd><dt><a class="struct" href="struct.ReadHandle.html" title="struct left_right::ReadHandle">Read<wbr>Handle</a></dt><dd>A read handle to a left-right guarded data structure.</dd><dt><a class="struct" href="struct.ReadHandleFactory.html" title="struct left_right::ReadHandleFactory">Read<wbr>Handle<wbr>Factory</a></dt><dd>A type that is both <code>Sync</code> and <code>Send</code> and lets you produce new <a href="struct.ReadHandle.html" title="struct left_right::ReadHandle"><code>ReadHandle</code></a> instances.</dd><dt><a class="struct" href="struct.Taken.html" title="struct left_right::Taken">Taken</a></dt><dd>A <strong>smart pointer</strong> to an owned backing data structure. This makes sure that the
+data is dropped correctly (using <a href="trait.Absorb.html#method.drop_second" title="method left_right::Absorb::drop_second"><code>Absorb::drop_second</code></a>).</dd><dt><a class="struct" href="struct.WriteHandle.html" title="struct left_right::WriteHandle">Write<wbr>Handle</a></dt><dd>A writer handle to a left-right guarded data structure.</dd></dl><h2 id="traits" class="section-header">Traits<a href="#traits" class="anchor">§</a></h2><dl class="item-table"><dt><a class="trait" href="trait.Absorb.html" title="trait left_right::Absorb">Absorb</a></dt><dd>Types that can incorporate operations of type <code>O</code>.</dd></dl><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.new.html" title="fn left_right::new">new</a></dt><dd>Construct a new write and read handle pair from the data structure default.</dd><dt><a class="fn" href="fn.new_from_empty.html" title="fn left_right::new_from_empty">new_<wbr>from_<wbr>empty</a></dt><dd>Construct a new write and read handle pair from an empty data structure.</dd></dl></section></div></main></body></html>

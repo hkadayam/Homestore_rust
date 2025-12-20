@@ -28,7 +28,7 @@ impl<T> AsyncRwLock<T> {
             lockword: AtomicU64::new(0),
             reader_count: AtomicU64::new(0),
             data: UnsafeCell::new(val),
-            lock_id: iomanager().alloc_lock_id(),
+            lock_id: iomgr().alloc_lock_id(),
         }
     }
 
@@ -49,7 +49,7 @@ impl<T> AsyncRwLock<T> {
                     Err(v) => lw = v,
                 }
             }
-            let wq = iomanager().reactor(rid).wait_queue(self.lock_id);
+            let wq = iomgr().reactor(rid).wait_queue(self.lock_id);
             wq.wait().await;
             let lw2 = self.lockword.load(Ordering::Acquire);
             if lw2 == 0 && self.reader_count.load(Ordering::Acquire) == 0 {
@@ -108,7 +108,7 @@ impl<T> AsyncRwLock<T> {
                     Err(v) => cur = v,
                 }
             }
-            let wq = iomanager().reactor(rid).wait_queue(self.lock_id);
+            let wq = iomgr().reactor(rid).wait_queue(self.lock_id);
             wq.wait().await;
         }
     }
@@ -177,7 +177,7 @@ impl<T> AsyncRwLock<T> {
         let rid = waiters.trailing_zeros() as usize;
         let mask = !(1u64 << (rid + 1));
         self.lockword.fetch_and(mask, Ordering::AcqRel);
-        iomanager().wake(rid, self.lock_id);
+        iomgr().wake(rid, self.lock_id);
     }
 }
 

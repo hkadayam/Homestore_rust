@@ -27,7 +27,7 @@ use smallvec::SmallVec;
 pub type ChunkNum = u16;
 pub type BlkCount = u16;
 pub type BlkNum = u32;
-pub type BlkTemp = u16;
+pub type BlkTemp = u32;
 pub type AllocatorId = u16;
 pub type StreamId = u64;
 

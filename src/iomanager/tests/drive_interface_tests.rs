@@ -4,7 +4,7 @@
 
 use std::{fs::OpenOptions, io::Write, path::PathBuf};
 
-use iomanager::{DriveInterface, IOBuffer};
+use iomgr::{DriveInterface, IOBuffer};
 
 #[cfg(feature = "tokio")]
 fn temp_file_path(name: &str) -> PathBuf {
@@ -28,7 +28,7 @@ async fn test_iobuffer_write_read_roundtrip() {
     create_temp_file(&path, 4096);
 
     let di = DriveInterface::new();
-    let iodev = DriveInterface::open_dev(path.to_str().unwrap(), 0).await.expect("open_dev");
+    let iodev = DriveInterface::open_dev(path.to_str().unwrap().to_string(), 0).await.expect("open_dev");
 
     // Prepare write buffer.
     let mut wbuf = IOBuffer::new(4096);
@@ -54,7 +54,7 @@ async fn test_iobuffer_writev_readv() {
     create_temp_file(&path, 3 * 1024);
 
     let di = DriveInterface::new();
-    let iodev = DriveInterface::open_dev(path.to_str().unwrap(), 0).await.expect("open_dev");
+    let iodev = DriveInterface::open_dev(path.to_str().unwrap().to_string(), 0).await.expect("open_dev");
 
     // Prepare vectored buffers.
     let bufs: Vec<IOBuffer> = (0..3)

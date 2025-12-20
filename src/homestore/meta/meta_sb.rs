@@ -128,22 +128,10 @@ impl MetaBlk {
         let compressed_sz = self.hdr.h.compressed_sz;
         let src_context_sz = self.hdr.h.src_context_sz;
         let compressed = self.hdr.h.compressed;
-        format!(
-            "magic: {:#x}, type: {}, version: {}, gen_cnt: {}, crc: {:#x}, next_bid: {:?}, prev_bid: {:?}, ovf_bid: {:?}, self_bid: {:?}, context_sz: {}, compressed_sz: {}, src_context_sz: {}, compressed: {}",
-            magic,
-            type_name,
-            version,
-            gen_cnt,
-            crc,
-            next_bid,
-            prev_bid,
-            ovf_bid,
-            self_bid,
-            context_sz,
-            compressed_sz,
-            src_context_sz,
-            compressed
-        )
+        format!("magic: {:#x}, type: {}, version: {}, gen_cnt: {}, crc: {:#x}, next_bid: {:?}, prev_bid: {:?}, \
+            ovf_bid: {:?}, context_sz: {}, compressed_sz: {}, src_context_sz: {}, compressed: {}, \
+            self_bid: {:?}", magic, type_name, version, gen_cnt, crc, next_bid, prev_bid, ovf_bid, context_sz,
+            compressed_sz, src_context_sz, compressed, self_bid)
     }
 }
 

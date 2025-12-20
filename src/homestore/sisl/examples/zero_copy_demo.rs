@@ -57,11 +57,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Show that we can create another bitset from the same data
     let copied_bitset = {
         // Get the data and create new IOBuffer from it
-        use iomanager::IOBuffer;
+        use iomgr::IOBuffer;
         let data_slice = buffer.to_vec();
         let mut new_buf = IOBuffer::new(data_slice.len());
         new_buf.as_mut_slice().copy_from_slice(&data_slice);
-        Bitset::try_from(new_buf)?
+        Bitset::load(new_buf)?.0
     };
     println!("8. Created bitset from buffer copy - all data matches:");
     println!("   ID: {}", copied_bitset.get_id());

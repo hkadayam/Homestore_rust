@@ -12,19 +12,27 @@
  * License for the specific language governing permissions and limitations
  * under the License.
  *
- ************************************************************ */
+ *************************************************** */
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicI64, Ordering},
+        Arc,
+    },
+    time::SystemTime,
+};
 
 use async_trait::async_trait;
-use iomanager::iomanager;
+use iomgr::iomgr;
 use sisl_rust::{reactor_local::ReactorLocal, RcuPtr};
 
 use super::{
     bitmap_blk_allocator::BitmapBlkAllocator,
     blk_allocator::{BlkAllocConfig, BlkAllocator},
+    segment_manager::{PortionBase, SegmentManager},
 };
-use crate::common::{AllocatorId, BlkAllocHints, BlkAllocStatus, BlkCount, BlkId, BlkIds, BlkNum};
+use crate::common::{AllocatorId, BlkAllocHints, BlkAllocStatus, BlkCount, BlkId, BlkIds, BlkNum, ChunkNum};
 
 /// State of the FixedBlkAllocator
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -36,29 +44,38 @@ enum State {
 
 /// FixedBlkAllocator - Fast allocator for fixed-size single-block allocations
 ///
-/// In Rust, this uses composition (not inheritance) to extend BitmapBlkAllocator. The `base`
-/// field contains the BitmapBlkAllocator, and FixedBlkAllocator implements BlkAllocator by
-/// delegating bitmap operations to base.
-///
 /// Features:
 /// - Only allocates blocks of size 1
 /// - Caches ALL free blocks per reactor using ReactorLocal<VecDeque>
 /// - Does not support temperature-based allocation
 /// - Allocates on first-come-first-serve basis (FIFO)
-/// - Uses base.disk_bm for persistent on-disk tracking
+/// - Uses ondisk_allocator for persistent on-disk tracking
+/// - ONLY supports persistent mode (non-persistent not supported)
 ///
 /// Recovery workflow:
-/// - During recovery: alloc() calls base.alloc(), free() calls base.free_on_disk()
+/// - During recovery: alloc() calls ondisk_allocator.alloc(), free() calls ondisk_allocator.free()
 /// - After recovery_completed(): alloc() pulls from free_queues, free() pushes to free_queues
 ///
 /// This is suitable for workloads that need many fixed-size allocations
 pub struct FixedBlkAllocator {
-    // Base allocator with bitmap (composition, not inheritance in Rust)
-    base: BitmapBlkAllocator,
+    // Ondisk allocator (always present - only persistent mode supported)
+    ondisk_allocator: BitmapBlkAllocator,
 
     // State - RcuPtr for lock-free reads (similar to C++ urcu_scoped_ptr)
     // Readers get consistent snapshot, writer updates atomically
     state: RcuPtr<State>,
+
+    // Direct fields from BitmapBlkAllocator
+    name: String,
+    blk_size: u32,
+    align_size: u32,
+    num_blks: BlkNum,
+    chunk_id: ChunkNum,
+    alloced_blk_count: AtomicI64,
+    reactors_count: usize,
+
+    // Shared segment manager
+    segment_mgr: Arc<SegmentManager>,
 
     // Per-reactor free block queues: ReactorLocal<VecDeque> for FIFO allocation
     free_queues: ReactorLocal<VecDeque<BlkNum>>,
@@ -67,61 +84,64 @@ pub struct FixedBlkAllocator {
 impl FixedBlkAllocator {
     /// Create a new FixedBlkAllocator
     ///
-    /// This creates the base BitmapBlkAllocator and wraps it with FixedBlkAllocator-specific
-    /// functionality (free block queue).
-    ///
-    /// If is_fresh=true: Start in Active state (no recovery needed)
-    /// If is_fresh=false: Start in Loading state
-    pub fn new(cfg: &BlkAllocConfig, is_fresh: bool, id: AllocatorId, num_reactors: u32) -> Self {
-        let base = BitmapBlkAllocator::new(cfg, is_fresh, id, num_reactors);
+    /// If buffer is None: Create fresh allocator in Active state
+    /// If buffer is Some: Load from buffer and start in Recovering state
+    pub fn new(
+        cfg: &BlkAllocConfig, buffer: Option<iomgr::IOBuffer>, id: AllocatorId, num_reactors: u32,
+    ) -> Result<Self, String> {
+        // FixedBlkAllocator only supports persistent mode
+        assert!(cfg.persistent, "FixedBlkAllocator only supports persistent mode");
 
-        // Determine initial state based on is_fresh
-        let initial_state = if is_fresh { State::Active } else { State::Recovering };
+        let num_blks = cfg.capacity;
+        let reactors_count = num_reactors.max(1) as usize;
 
-        Self { base, state: RcuPtr::new(initial_state), free_queues: ReactorLocal::new(|| VecDeque::new()) }
+        // If buffer is provided, it means we were asked to load from disk, so we start in Recovering state
+        let initial_state = if buffer.is_none() { State::Active } else { State::Recovering };
+
+        // Create BitmapBlkAllocator and get its Arc<SegmentManager>
+        type PortionCreator = fn(u32, BlkNum, BlkNum) -> Box<dyn PortionBase>;
+        let ondisk_allocator = BitmapBlkAllocator::new(cfg, buffer, id, num_reactors, None::<PortionCreator>)?;
+        let segment_mgr = ondisk_allocator.segment_mgr();
+
+        Ok(Self {
+            ondisk_allocator,
+            state: RcuPtr::new(initial_state),
+            name: cfg.unique_name.clone(),
+            blk_size: cfg.blk_size,
+            align_size: cfg.align_size,
+            num_blks,
+            chunk_id: id,
+            alloced_blk_count: AtomicI64::new(0),
+            reactors_count,
+            segment_mgr,
+            free_queues: ReactorLocal::new(|| VecDeque::new()),
+        })
     }
 
-    /// Get a reference to the base BitmapBlkAllocator
+    /// Reload free blocks from disk bitmap into per-reactor free queues. This runs on each reactor
+    /// and loads blocks from its portion.
     ///
-    /// This makes the composition pattern explicit - FixedBlkAllocator
-    /// "has-a" BitmapBlkAllocator, not "is-a" (Rust doesn't have inheritance)
-    pub fn base(&self) -> &BitmapBlkAllocator { &self.base }
-
-    /// Get a mutable reference to the base BitmapBlkAllocator
-    pub fn base_mut(&mut self) -> &mut BitmapBlkAllocator { &mut self.base }
-
-    /// Start loading from persistent storage - called at the beginning of recovery
-    ///
-    /// This method:
-    /// 1. Sets state to Loading
-    /// 2. Loads the bitmap from the provided buffer into the base allocator
-    pub fn load_start(&mut self, buffer: iomanager::IOBuffer) -> Result<(), String> {
-        self.state.update(State::Recovering);
-        self.base.load_start(buffer)
-    }
-
-    /// Reload free blocks from disk bitmap into per-reactor free queues
-    /// This runs on each reactor and loads blocks from its portion
+    /// Important Note: While reloading the free blocks, it ensures that each reactor gets the
+    /// portion corresponding to its ondisk version, however, once system is running it is not
+    /// guaranteed or even needed to maintain that. Any blk free operation irrespective of which
+    /// reactor it belonged can be called on any reactors and it will enqueue in the calling
+    /// reactor's free queue.
     fn reload_per_reactor_q(&self) {
-        let reactor_id = iomanager().current_reactor_id();
         let my_queue = self.free_queues.get();
-
-        // Check if persistent
-        if !self.base.is_persistent {
-            return;
-        }
-        let disk_bm = &self.base.disk_bm;
+        let disk_bm = &self.ondisk_allocator.disk_bm;
 
         // Iterate through all segments
-        for seg in &self.base.segments {
-            // Get my portion directly by reactor_id
-            let my_portion = seg.portion();
+        for seg_idx in 0..self.segment_mgr.segments_count() {
+            if let Some(seg) = self.segment_mgr.get_segment(seg_idx as usize) {
+                // Get my portion directly by reactor_id
+                let my_portion = seg.my_ondisk_portion();
 
-            // Iterate through blocks in my portion
-            for blk_num in my_portion.start_blk()..my_portion.end_blk() {
-                // Check if block is free (not set in disk bitmap)
-                if !disk_bm.is_bits_set(blk_num as u64, 1) {
-                    my_queue.push_back(blk_num);
+                // Iterate through blocks in my portion
+                for blk_num in my_portion.start_blk()..my_portion.end_blk() {
+                    // Check if block is free (not set in disk bitmap)
+                    if !disk_bm.is_bits_set(blk_num as u64, 1) {
+                        my_queue.push_back(blk_num);
+                    }
                 }
             }
         }
@@ -138,80 +158,168 @@ impl FixedBlkAllocator {
 // - Delegate method (reserve) calls base.method()
 // - Accessor methods forward to base fields
 #[async_trait]
-#[async_trait]
 impl BlkAllocator for FixedBlkAllocator {
-    fn alloc_contiguous(&mut self, bid: &mut BlkId) -> BlkAllocStatus {
-        let mut bids = BlkIds::new();
-        let status = self.alloc(1, &BlkAllocHints::default(), &mut bids);
-        if status == BlkAllocStatus::Success && !bids.is_empty() {
-            *bid = bids[0];
+    async fn alloc_contiguous(&self, nblks: BlkCount, hints: &BlkAllocHints) -> (BlkAllocStatus, Option<BlkId>) {
+        // FixedBlkAllocator always allocates contiguous blocks since it's fixed size
+        let (status, bids) = self.alloc(nblks, hints).await;
+        if status == BlkAllocStatus::Success || (status == BlkAllocStatus::Partial && hints.partial_alloc_ok) {
+            (status, bids.first().copied())
+        } else {
+            (status, None)
         }
-        status
     }
 
     /// Override: FixedBlkAllocator-specific allocation
     /// During recovery: Allocate directly from disk bitmap
     /// After recovery: Pop from per-reactor free queue (FIFO)
-    fn alloc(&mut self, nblks: BlkCount, hint: &BlkAllocHints, out_bids: &mut BlkIds) -> BlkAllocStatus {
+    fn alloc_immediate(&self, nblks: BlkCount, hint: &BlkAllocHints, out_bids: &mut BlkIds) -> BlkAllocStatus {
         if nblks != 1 {
             log::error!("FixedBlkAllocator only supports single block allocation, requested: {}", nblks);
             return BlkAllocStatus::Failed;
         }
 
         let state_guard = self.state.read();
-        if *state_guard == State::Recovering {
+        let status = if *state_guard == State::Recovering {
             // During recovery: allocate directly from disk bitmap
-            let bid = self.base.alloc(hint.desired_temp as u8, 1);
-            if bid.is_valid() {
-                out_bids.push(bid);
-                BlkAllocStatus::Success
-            } else {
-                BlkAllocStatus::SpaceFull
-            }
+            self.ondisk_allocator.alloc_immediate(nblks, hint, out_bids)
         } else {
             // After recovery: pop from per-reactor free queue (FIFO)
             let my_queue = self.free_queues.get();
             if let Some(blk_num) = my_queue.pop_front() {
-                out_bids.push(BlkId::new(blk_num, 1, self.base.chunk_id));
+                out_bids.push(BlkId::new(blk_num, 1, self.chunk_id));
                 BlkAllocStatus::Success
             } else {
                 BlkAllocStatus::SpaceFull
             }
+        };
+
+        if status == BlkAllocStatus::Success {
+            self.alloced_blk_count.fetch_add(nblks as i64, Ordering::Relaxed);
         }
+        status
     }
 
-    // Delegate: Use base BitmapBlkAllocator's on-disk bitmap tracking
-    fn reserve(&mut self, bid: &BlkId) -> BlkAllocStatus { self.base.reserve(bid) }
+    /// Allocate nblks asynchronously - tries current reactor first, then others
+    async fn alloc(&self, nblks: BlkCount, hints: &BlkAllocHints) -> (BlkAllocStatus, BlkIds) {
+        // Step 1: Try allocating on current reactor first
+        let mut out_blkids = BlkIds::new();
+        let status = self.alloc_immediate(nblks, hints, &mut out_blkids);
+        if status == BlkAllocStatus::Success {
+            return (status, out_blkids);
+        }
+        
+        // Step 2: If local allocation failed, try other reactors
+        let reactor_count = iomgr().num_reactors();
+        let current_reactor = iomgr().current_reactor_id();
+        
+        // Use current time nanos for pseudo-random starting point
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let start_reactor = (nanos as usize) % reactor_count;
+        
+        let self_ptr = self as *const Self as usize;
+        
+        // Try all other reactors starting from random position
+        for i in 0..reactor_count {
+            let reactor_id = (start_reactor + i) % reactor_count;
+            if reactor_id == current_reactor {
+                continue; // Skip current reactor, already tried
+            }
+            
+            let hints_copy = hints.clone();
+            let (status, bids) = iomgr()
+                .spawn_waitable(iomgr::ReactorTarget::Reactor(reactor_id), async move {
+                    let allocator = unsafe { &*(self_ptr as *const FixedBlkAllocator) };
+                    let mut out_blkids = BlkIds::new();
+                    let status = allocator.alloc_immediate(nblks, &hints_copy, &mut out_blkids);
+                    (status, out_blkids)
+                })
+                .await;
+            
+            if status == BlkAllocStatus::Success {
+                return (status, bids);
+            }
+        }
+        
+        // All reactors exhausted
+        (BlkAllocStatus::SpaceFull, BlkIds::new())
+    }
 
-    /// Override: FixedBlkAllocator-specific free
-    /// During recovery: Free directly to disk bitmap
-    /// After recovery: Push to front of per-reactor free queue (FIFO)
-    fn free(&mut self, bid: &BlkId) {
+    fn schedule_commit(&self, bid: &BlkId) -> BlkAllocStatus { self.ondisk_allocator.schedule_commit(bid) }
+
+    /// FixedBlkAllocator free will push to front of per-reactor free queue (FIFO). It does not
+    /// maintain portion boundary and thus a reactor might get a blk from a portion that is not
+    /// technically assigned to that reactor in persistent portion of allocation. This is fine and
+    /// still thread safe because ondisk allocator will queue the free and actually free up in
+    /// correct reactor.
+    fn schedule_free(&self, bid: &BlkId) {
         debug_assert_eq!(bid.blk_count(), 1, "FixedBlkAllocator only supports single block, got: {}", bid.blk_count());
+        self.ondisk_allocator.schedule_free(bid);
 
         let state_guard = self.state.read();
-        if *state_guard == State::Recovering {
-            // During recovery: free directly to disk bitmap
-            if self.base.is_persistent {
-                self.base.free_on_disk(bid);
-            }
-        } else {
-            // After recovery: push to front of per-reactor free queue (FIFO)
+        if *state_guard == State::Active {
+            // In active state: push to front of per-reactor free queue (FIFO)
             let my_queue = self.free_queues.get();
             my_queue.push_front(bid.blk_num());
         }
+        
+        self.alloced_blk_count.fetch_sub(bid.blk_count() as i64, Ordering::Relaxed);
+    }
+
+    /// Free a single block asynchronously and wait for completion
+    async fn free(&self, bid: &BlkId) {
+        let mut bids = BlkIds::new();
+        bids.push(*bid);
+        self.free_batch(&bids).await;
+    }
+
+    /// Free multiple blocks asynchronously across appropriate reactors. Use this method if you are
+    /// in async function and you want these blks to be again allocable after calling await.
+    async fn free_batch(&self, bids: &BlkIds) {
+        // Step 1: Call ondisk allocator's free_batch
+        self.ondisk_allocator.free_batch(bids).await;
+
+        // Step 2: Check if active and split BlkIds equally across all reactors
+        {
+            let state_guard = self.state.read();
+            if *state_guard != State::Active {
+                return;
+            }
+        }
+
+        // Step 3: If active, push to free_queues on each reactor
+        let parts: Vec<Vec<BlkId>> =
+            bids.iter().enumerate().fold(vec![Vec::new(); self.reactors_count], |mut acc, (i, bid)| {
+                let reactor_id = i % self.reactors_count;
+                acc[reactor_id].push(*bid);
+                acc
+            });
+
+        // Step 4: Spawn on each reactor and await completion
+        let self_ptr_addr = self as *const FixedBlkAllocator as usize;
+        for (reactor_id, reactor_bids) in parts.into_iter().enumerate() {
+            if reactor_bids.is_empty() {
+                continue;
+            }
+            iomgr()
+                .spawn_waitable(iomgr::ReactorTarget::Reactor(reactor_id), async move {
+                    unsafe {
+                        let allocator = &*(self_ptr_addr as *const FixedBlkAllocator);
+                        let my_queue = allocator.free_queues.get();
+                        for bid in reactor_bids {
+                            debug_assert_eq!(bid.blk_count(), 1, "FixedBlkAllocator only supports single block");
+                            my_queue.push_front(bid.blk_num());
+                        }
+                    }
+                })
+                .await;
+        }
+
+        // Step 5: Update alloced_blk_count (always, regardless of state)
+        self.alloced_blk_count.fetch_sub(bids.len() as i64, Ordering::Relaxed);
     }
 
     fn available_blks(&self) -> BlkNum {
-        // Sum up all free blocks across all reactors using unsafe get_for_reactor
-        let mut total = 0;
-        for reactor_id in 0..self.base.reactors_count {
-            unsafe {
-                let q = self.free_queues.get_for_reactor(reactor_id);
-                total += q.len() as BlkNum;
-            }
-        }
-        total
+        self.get_total_blks() - self.get_used_blks()
     }
 
     fn get_defrag_nblks(&self) -> BlkNum {
@@ -219,30 +327,21 @@ impl BlkAllocator for FixedBlkAllocator {
         0
     }
 
-    fn get_used_blks(&self) -> BlkNum { self.get_total_blks() - self.available_blks() }
+    fn get_used_blks(&self) -> BlkNum { self.alloced_blk_count.load(Ordering::Relaxed) as BlkNum }
 
-    async fn is_blk_alloced(&self, _in_bid: &BlkId, _use_lock: bool) -> bool {
-        // In C++ this always returns true
-        true
+    async fn is_blk_alloced(&self, b: &BlkId, is_thread_safe: bool) -> bool {
+        self.ondisk_allocator.is_blk_alloced(b, is_thread_safe).await
     }
 
-    // Delegate: Use base BitmapBlkAllocator's disk bitmap checking
+    async fn recover(&mut self) {
+        // Initialize alloced_blk_count from ondisk allocator
+        let used_blks = self.ondisk_allocator.get_used_blks();
+        self.alloced_blk_count.store(used_blks as i64, Ordering::Relaxed);
 
-
-    fn load_start(&mut self, buffer: iomanager::IOBuffer) -> Result<(), String> {
-        self.state.update(State::Recovering);
-        self.base.load_start(buffer)
-    }
-
-    async fn load_finalize(&mut self) {
-        // Step 1: Finalize pending bitmap operations
-        self.base.finalize_pending_items().await;
-
-        // Step 2: Spawn reload_reactor() on each reactor
-        let reactors_count = self.base.reactors_count;
-        for reactor_id in 0..reactors_count {
-            let self_ptr_addr = self as *mut FixedBlkAllocator as usize;
-            iomanager().spawn_on_reactor(reactor_id, async move {
+        // Spawn reload_reactor() on each reactor to populate free queues from disk bitmap
+        for reactor_id in 0..self.reactors_count {
+            let self_ptr_addr = self as *const FixedBlkAllocator as usize;
+            iomgr().spawn_detached(iomgr::ReactorTarget::Reactor(reactor_id), async move {
                 unsafe {
                     let allocator = &*(self_ptr_addr as *const FixedBlkAllocator);
                     allocator.reload_per_reactor_q();
@@ -250,28 +349,21 @@ impl BlkAllocator for FixedBlkAllocator {
             });
         }
 
-        // Step 3: Move to active state (atomic update via RCU)
+        // Move to active state (atomic update via RCU)
         self.state.update(State::Active);
     }
 
     fn to_string(&self) -> String {
-        format!("{}: Total Blks={}, Available Blks={}", self.base.name, self.get_total_blks(), self.available_blks())
+        format!("{}: Total Blks={}, Available Blks={}", self.name, self.get_total_blks(), self.available_blks())
     }
 
-    // Accessor delegation: Forward to base fields
-    fn get_align_size(&self) -> u32 { self.base.align_size }
+    fn get_align_size(&self) -> u32 { self.align_size }
 
-    // Accessor delegation: Forward to base fields
-    fn get_total_blks(&self) -> BlkNum { self.base.num_blks }
+    fn get_total_blks(&self) -> BlkNum { self.num_blks }
 
-    // Accessor delegation: Forward to base fields
-    fn get_name(&self) -> &str { &self.base.name }
+    fn get_name(&self) -> &str { &self.name }
 
-    // Accessor delegation: Forward to base fields
-    fn is_persistent(&self) -> bool { self.base.is_persistent }
-
-    // Accessor delegation: Forward to base fields
-    fn get_blk_size(&self) -> u32 { self.base.blk_size }
+    fn get_blk_size(&self) -> u32 { self.blk_size }
 
     fn get_status(&self, _log_level: i32) -> String {
         format!(
@@ -306,7 +398,7 @@ mod tests {
     #[tokio::test]
     async fn state_transitions_recovery_to_active() {
         let cfg = make_cfg(16);
-        let mut a = FixedBlkAllocator::new(&cfg, true, 0, 1);
+        let mut a = FixedBlkAllocator::new(&cfg, None, 0, 1).expect("Failed to create allocator");
         assert_eq!(a.current_state(), State::Recovering);
         a.load_finalize().await;
         assert_eq!(a.current_state(), State::Active);
@@ -315,7 +407,7 @@ mod tests {
     #[tokio::test]
     async fn alloc_and_free_under_active() {
         let cfg = make_cfg(4);
-        let mut a = FixedBlkAllocator::new(&cfg, true, 0, 1);
+        let mut a = FixedBlkAllocator::new(&cfg, None, 0, 1).expect("Failed to create allocator");
         a.load_finalize().await;
         let mut out = BlkId::new(0, 0, 0);
         assert_eq!(a.alloc_contiguous(&mut out), BlkAllocStatus::Success);
@@ -329,7 +421,7 @@ mod tests {
     #[test]
     fn fixed_allocator_basic() {
         let cfg = BlkAllocConfig::new(4096, 4096, 1024 * 1024, false, "test".to_string(), 1);
-        let mut alloc = FixedBlkAllocator::new(&cfg, true, 0, 1);
+        let mut alloc = FixedBlkAllocator::new(&cfg, None, 0, 1).expect("Failed to create allocator");
         let mut bid = BlkId::default();
         let status = alloc.alloc(1, &BlkAllocHints::default(), &mut bid);
         assert_eq!(status, BlkAllocStatus::Success);
@@ -342,7 +434,7 @@ mod tests {
     #[test]
     fn fixed_allocator_free_and_reuse() {
         let cfg = BlkAllocConfig::new(4096, 4096, 4096 * 10, false, "test".to_string(), 1);
-        let mut alloc = FixedBlkAllocator::new(&cfg, true, 0, 1);
+        let mut alloc = FixedBlkAllocator::new(&cfg, None, 0, 1).expect("Failed to create allocator");
         let mut bids = Vec::new();
         for _ in 0..10 {
             let mut bid = BlkId::default();
@@ -362,7 +454,7 @@ mod tests {
     async fn test_persistent_alloc_free_serialize() {
         // Create persistent allocator with 100 blocks
         let cfg = BlkAllocConfig::new(4096, 4096, 4096 * 100, true, "test_persistent".to_string(), 1);
-        let mut alloc = FixedBlkAllocator::new(&cfg, true, 0, 1);
+        let mut alloc = FixedBlkAllocator::new(&cfg, None, 0, 1).expect("Failed to create allocator");
 
         // Move to active state
         alloc.load_finalize().await;
@@ -410,7 +502,7 @@ mod tests {
     async fn test_recovery_workflow() {
         // Phase 1: Create fresh allocator and do some operations
         let cfg = BlkAllocConfig::new(4096, 4096, 4096 * 50, true, "test_recovery".to_string(), 1);
-        let mut alloc = FixedBlkAllocator::new(&cfg, true, 0, 1);
+        let mut alloc = FixedBlkAllocator::new(&cfg, None, 0, 1).expect("Failed to create allocator");
 
         // Move to active state
         alloc.load_finalize().await;
@@ -437,16 +529,13 @@ mod tests {
         let buffer = guard.buffer().expect("Should have buffer");
 
         // Clone the buffer for recovery simulation
-        let mut saved_buffer = iomanager::IOBuffer::new(buffer.len());
+        let mut saved_buffer = iomgr::IOBuffer::new(buffer.len());
         saved_buffer.as_mut_slice().copy_from_slice(buffer.as_slice());
         drop(guard);
 
         // Phase 2: Simulate restart - create new allocator from saved state
-        let mut alloc2 = FixedBlkAllocator::new(&cfg, false, 0, 1);
-        assert_eq!(alloc2.current_state(), State::Recovering, "New allocator should start in Loading state");
-
-        // Load the saved bitmap
-        alloc2.load_start(saved_buffer).expect("Failed to load bitmap");
+        let mut alloc2 = FixedBlkAllocator::new(&cfg, Some(saved_buffer), 0, 1).expect("Failed to create allocator");
+        assert_eq!(alloc2.current_state(), State::Recovering, "New allocator should start in Recovering state");
 
         // During recovery, reserve and free specific blocks
         let recovery_bid = BlkId::new(25, 1, 0);
@@ -473,7 +562,7 @@ mod tests {
     #[tokio::test]
     async fn test_operations_during_buffer_acquisition() {
         let cfg = BlkAllocConfig::new(4096, 4096, 4096 * 80, true, "test_guard_ops".to_string(), 1);
-        let mut alloc = FixedBlkAllocator::new(&cfg, true, 0, 1);
+        let mut alloc = FixedBlkAllocator::new(&cfg, None, 0, 1).expect("Failed to create allocator");
 
         // Move to active state
         alloc.load_finalize().await;
@@ -547,7 +636,7 @@ mod tests {
         let cfg = BlkAllocConfig::new(4096, 4096, 4096 * 60, true, "test_mixed".to_string(), 1);
 
         // === Part 1: Initial operations ===
-        let mut alloc = FixedBlkAllocator::new(&cfg, true, 0, 1);
+        let mut alloc = FixedBlkAllocator::new(&cfg, None, 0, 1).expect("Failed to create allocator");
         alloc.load_finalize().await;
 
         // Allocate 25 blocks
@@ -577,16 +666,14 @@ mod tests {
         // Serialize
         let guard = alloc.base.acquire_underlying_buffer().await;
         let buffer = guard.buffer().expect("Buffer");
-        let mut saved = iomanager::IOBuffer::new(buffer.len());
+        let mut saved = iomgr::IOBuffer::new(buffer.len());
         saved.as_mut_slice().copy_from_slice(buffer.as_slice());
         drop(guard);
         drop(alloc);
 
         // === Part 2: Recovery with operations ===
-        let mut alloc2 = FixedBlkAllocator::new(&cfg, false, 0, 1);
+        let mut alloc2 = FixedBlkAllocator::new(&cfg, Some(saved), 0, 1).expect("Failed to create allocator");
         assert_eq!(alloc2.current_state(), State::Recovering);
-
-        alloc2.load_start(saved).expect("Load failed");
 
         // During recovery: reserve specific blocks
         assert_eq!(alloc2.reserve(&BlkId::new(40, 1, 0)), BlkAllocStatus::Success);

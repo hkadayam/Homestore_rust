@@ -12,7 +12,8 @@
 use std::error::Error;
 
 use aligned_vec::{AVec, RuntimeAlign};
-use sisl_rust::{AlignedBuffer, BitsetSerialized, BufferView};
+use sisl_rust::BitsetSerialized;
+use bytes::Bytes;
 use zerocopy::{IntoBytes, Ref};
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -47,7 +48,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         nbits: 1024,
         skip_bits: 0,
         word_count: 16,
-        _padding: [0; 8],
+        set_count: 0,
     };
 
     // Convert to bytes using zerocopy (safe transmutation)
@@ -84,27 +85,25 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     // ===== 3. Comparison with Current Implementation =====
-    println!("3. Comparison with current AlignedBuffer:");
+    println!("3. Comparison with aligned-vec:");
 
-    // Current approach
-    let _current_buffer = AlignedBuffer::new(8192, 4096)?;
-    println!("   Current: Custom AlignedBuffer with unsafe pointer management");
+    // aligned-vec approach - safe and efficient
     println!("   Improved: aligned-vec with safe Rust Vec-like API");
     println!("   Benefits: ✅ No unsafe code ✅ Drop-in Vec replacement ✅ Serde support\n");
 
-    // ===== 4. Buffer View Demo (already optimal) =====
-    println!("4. BufferView with bytes crate (already excellent):");
+    // ===== 4. Buffer View Demo (using bytes crate) =====
+    println!("4. BufferView with bytes crate:");
 
     let data = b"Hello, World! This is zero-copy buffer view demonstration.";
-    let buffer_view = BufferView::from_slice(data);
+    let buffer_view = Bytes::from_static(data);
 
     // Zero-copy slicing
     let hello = buffer_view.slice(0..5);
     let world = buffer_view.slice(7..12);
 
-    println!("   ✅ Original: {}", buffer_view.to_string_lossy());
-    println!("   ✅ Slice 1: {}", hello.to_string_lossy());
-    println!("   ✅ Slice 2: {}", world.to_string_lossy());
+    println!("   ✅ Original: {}", String::from_utf8_lossy(&buffer_view));
+    println!("   ✅ Slice 1: {}", String::from_utf8_lossy(&hello));
+    println!("   ✅ Slice 2: {}", String::from_utf8_lossy(&world));
     println!("   ✅ Zero-copy operations with reference counting\n");
 
     // ===== 5. Performance Benefits Summary =====
@@ -158,7 +157,7 @@ mod tests {
             nbits: 256,
             skip_bits: 0,
             word_count: 4,
-            _padding: [0; 8],
+            set_count: 0,
         };
 
         // Safe serialization
@@ -185,22 +184,22 @@ mod tests {
     #[test]
     fn test_zero_copy_buffer_views() {
         let data = b"The quick brown fox jumps over the lazy dog";
-        let view = BufferView::from_slice(data);
+        let view = Bytes::from_static(data);
 
         // Zero-copy slicing
         let quick = view.slice(4..9);
         let brown = view.slice(10..15);
         let fox = view.slice(16..19);
 
-        assert_eq!(quick.as_slice(), b"quick");
-        assert_eq!(brown.as_slice(), b"brown");
-        assert_eq!(fox.as_slice(), b"fox");
+        assert_eq!(&quick[..], b"quick");
+        assert_eq!(&brown[..], b"brown");
+        assert_eq!(&fox[..], b"fox");
 
         // All views should be zero-copy (same underlying data)
-        let original_bytes = view.as_bytes();
-        let quick_bytes = quick.as_bytes();
+        let original_ptr = view.as_ptr() as usize;
+        let quick_ptr = quick.as_ptr() as usize;
 
         // Verify they point to same memory region
-        assert_eq!(quick_bytes.as_ptr() as usize, original_bytes.as_ptr() as usize + 4);
+        assert_eq!(quick_ptr, original_ptr + 4);
     }
 }

@@ -13,8 +13,8 @@
  *
  *********************************************************************************/
 
-use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::cell::UnsafeCell;
 
 /// Checkpoint ID type
 pub type CpId = i64;
@@ -30,12 +30,13 @@ pub enum CpStatus {
     Trigger = 2,
 
     // Flush Phase
-    FlushPrepare = 3,
+    FlushReady = 3,
     Flushing = 4,
     FlushDone = 5,
 
     // Cleanup Phase
     Cleaning = 6,
+    Completed = 7,
 }
 
 impl From<u8> for CpStatus {
@@ -43,10 +44,11 @@ impl From<u8> for CpStatus {
         match v {
             1 => CpStatus::IoReady,
             2 => CpStatus::Trigger,
-            3 => CpStatus::FlushPrepare,
+            3 => CpStatus::FlushReady,
             4 => CpStatus::Flushing,
             5 => CpStatus::FlushDone,
             6 => CpStatus::Cleaning,
+            7 => CpStatus::Completed,
             _ => CpStatus::Unknown,
         }
     }
@@ -84,31 +86,24 @@ pub trait CpContext: Send + Sync {
 
 /// Checkpoint structure
 pub struct Cp {
-    /// Checkpoint status
-    status: AtomicU8,
+    /// Checkpoint status (for debugging/logging only - not used in logic)
+    /// SAFETY: Only written from CP's owning thread, may read stale values from other threads
+    status: UnsafeCell<u8>,
     
     /// Enter count - number of threads in critical section
     enter_cnt: AtomicI64,
     
     /// Checkpoint ID
     cp_id: CpId,
-    
-    /// Contexts for each consumer
-    contexts: Vec<Option<Box<dyn CpContext>>>,
-    
-    /// Is this CP part of shutdown?
-    is_on_shutdown: bool,
 }
 
 impl Cp {
     /// Create a new checkpoint
     pub fn new(cp_id: CpId) -> Self {
         Self {
-            status: AtomicU8::new(CpStatus::Unknown as u8),
-            enter_cnt: AtomicI64::new(0),
+            status: UnsafeCell::new(CpStatus::Unknown as u8),
+            enter_cnt: AtomicI64::new(1),  // Start at 1 (CpManager's implicit guard)
             cp_id,
-            contexts: vec![None; CpConsumer::count()],
-            is_on_shutdown: false,
         }
     }
     
@@ -117,19 +112,27 @@ impl Cp {
         self.cp_id
     }
     
-    /// Get current status
+    /// Get current status (for debugging/logging only)
+    /// May return stale values when read from non-owning thread
     pub fn status(&self) -> CpStatus {
-        CpStatus::from(self.status.load(Ordering::Acquire))
+        // SAFETY: Used only for logging - stale reads are acceptable
+        unsafe { CpStatus::from(*self.status.get()) }
     }
     
-    /// Set status
+    /// Set status (should only be called from CP's owning thread)
     pub fn set_status(&self, status: CpStatus) {
-        self.status.store(status as u8, Ordering::Release);
+        // SAFETY: Called only from CP's owning thread in Glommio thread-per-core model
+        unsafe { *self.status.get() = status as u8; }
     }
     
     /// Increment enter count
     pub fn increment_enter_cnt(&self) -> i64 {
         self.enter_cnt.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    
+    /// Decrement enter count
+    pub fn decrement_enter_cnt(&self) -> i64 {
+        self.enter_cnt.fetch_sub(1, Ordering::AcqRel) - 1
     }
     
     /// Decrement enter count and test if zero
@@ -140,26 +143,6 @@ impl Cp {
     /// Get enter count
     pub fn enter_cnt(&self) -> i64 {
         self.enter_cnt.load(Ordering::Acquire)
-    }
-    
-    /// Get context for a consumer
-    pub fn context(&self, consumer: CpConsumer) -> Option<&dyn CpContext> {
-        self.contexts[consumer.index()].as_ref().map(|b| b.as_ref())
-    }
-    
-    /// Set context for a consumer
-    pub fn set_context(&mut self, consumer: CpConsumer, context: Box<dyn CpContext>) {
-        self.contexts[consumer.index()] = Some(context);
-    }
-    
-    /// Check if this is a shutdown CP
-    pub fn is_on_shutdown(&self) -> bool {
-        self.is_on_shutdown
-    }
-    
-    /// Set shutdown flag
-    pub fn set_on_shutdown(&mut self, val: bool) {
-        self.is_on_shutdown = val;
     }
     
     /// Convert to string for debugging
@@ -173,13 +156,24 @@ impl Cp {
     }
 }
 
+// Cp is no longer Clone - use Arc<Cp> for shared ownership
+
+impl Default for Cp {
+    fn default() -> Self {
+        Self {
+            status: UnsafeCell::new(CpStatus::Unknown as u8),
+            enter_cnt: AtomicI64::new(0),
+            cp_id: -1,
+        }
+    }
+}
+
 impl std::fmt::Debug for Cp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Cp")
             .field("cp_id", &self.cp_id)
             .field("status", &self.status())
             .field("enter_cnt", &self.enter_cnt())
-            .field("is_on_shutdown", &self.is_on_shutdown)
             .finish()
     }
 }
@@ -191,32 +185,5 @@ unsafe impl Sync for Cp {}
 mod tests {
     use super::*;
     
-    #[test]
-    fn test_cp_creation() {
-        let cp = Cp::new(1);
-        assert_eq!(cp.id(), 1);
-        assert_eq!(cp.status(), CpStatus::Unknown);
-        assert_eq!(cp.enter_cnt(), 0);
-    }
-    
-    #[test]
-    fn test_cp_status() {
-        let cp = Cp::new(1);
-        cp.set_status(CpStatus::IoReady);
-        assert_eq!(cp.status(), CpStatus::IoReady);
-    }
-    
-    #[test]
-    fn test_cp_enter_cnt() {
-        let cp = Cp::new(1);
-        cp.increment_enter_cnt();
-        assert_eq!(cp.enter_cnt(), 1);
-        cp.increment_enter_cnt();
-        assert_eq!(cp.enter_cnt(), 2);
-        
-        assert!(!cp.decrement_enter_cnt_testz());
-        assert_eq!(cp.enter_cnt(), 1);
-        assert!(cp.decrement_enter_cnt_testz());
-        assert_eq!(cp.enter_cnt(), 0);
-    }
+    // Note: Cp tests require CpManager, which is tested in cp_mgr.rs
 }

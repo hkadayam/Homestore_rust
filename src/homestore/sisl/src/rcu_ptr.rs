@@ -71,7 +71,7 @@ where
     T: Clone,
 {
     reader: ReadHandle<RcuValue<T>>,
-    writer: WriteHandle<RcuValue<T>, T>,
+    writer: std::cell::UnsafeCell<WriteHandle<RcuValue<T>, T>>,
 }
 
 /// Guard that provides access to the RCU-protected value
@@ -101,7 +101,7 @@ where
     /// Create a new RcuPtr with initial value
     pub fn new(initial: T) -> Self {
         let (writer, reader) = left_right::new::<RcuValue<T>, T>();
-        let mut rcu = Self { reader, writer };
+        let mut rcu = Self { reader, writer: std::cell::UnsafeCell::new(writer) };
         rcu.update(initial);
         rcu
     }
@@ -130,15 +130,22 @@ where
     /// let guard = rcu.read();
     /// assert_eq!(*guard, 42);  // Dereference to get the value
     /// ```
-    pub fn read(&self) -> impl std::ops::Deref<Target = T> + '_ { RcuGuard { guard: self.reader.enter().unwrap() } }
+    pub fn read(&self) -> RcuGuard<'_, T> { RcuGuard { guard: self.reader.enter().unwrap() } }
 
     /// Update the value atomically
     ///
     /// This passes T directly as the operation parameter to publish()
     /// The Absorb trait handles replacing the value
-    pub fn update(&mut self, new_value: T) {
-        self.writer.append(new_value);
-        self.writer.publish();
+    ///
+    /// # Safety
+    /// Uses interior mutability via UnsafeCell. The caller must ensure that
+    /// only one thread calls update() at a time for correct behavior.
+    pub fn update(&self, new_value: T) {
+        unsafe {
+            let writer = &mut *self.writer.get();
+            writer.append(new_value);
+            writer.publish();
+        }
     }
 }
 

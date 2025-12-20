@@ -41,7 +41,8 @@ pub struct ChunkInfo {
     pub chunk_ordinal: u32,       // Chunk ordinal within the vdev on this pdev
     pub chunk_allocated: u8,      // Is chunk allocated or free (0x00 = free, 0x01 = allocated)
     pub checksum: u16,            // checksum of this chunk info
-    pub padding: [u8; 25],        // Padding to make it 64 bytes
+    // Pad the header to a fixed 512 bytes
+    pub padding: [u8; 289],
     pub chunk_selector_private: [u8; 64], // Chunk selector private area
     pub user_private: [u8; 128],  // Opaque user of the chunk information
 }
@@ -60,7 +61,7 @@ impl ChunkInfo {
             chunk_ordinal: 0,
             chunk_allocated: 0x00,
             checksum: 0,
-            padding: [0; 25],
+            padding: [0; 289],
             chunk_selector_private: [0; 64],
             user_private: [0; 128],
         }
@@ -108,22 +109,83 @@ impl Default for ChunkInfo {
     }
 }
 
+use std::cell::UnsafeCell;
+use std::sync::Arc;
+
 /// Chunk represents a contiguous region of storage on a physical device
-#[derive(Debug)]
 pub struct Chunk {
     pub chunk_info: ChunkInfo,
     pub chunk_slot: u32,
-    pub stream_id: u32,
+    pdev: Arc<super::physical_dev::PhysicalDev>,
+    blk_allocator: UnsafeCell<Option<Box<dyn crate::blkalloc::BlkAllocator>>>,
 }
 
 impl Chunk {
     pub const MAX_CHUNK_SIZE: u32 = u32::MAX;
 
-    pub fn new(chunk_info: ChunkInfo, chunk_slot: u32, stream_id: u32) -> Self {
+    pub fn new(chunk_info: ChunkInfo, chunk_slot: u32, pdev: Arc<super::physical_dev::PhysicalDev>) -> Self {
         Self {
             chunk_info,
             chunk_slot,
-            stream_id,
+            pdev,
+            blk_allocator: UnsafeCell::new(None),
+        }
+    }
+
+    /// Get reference to the physical device this chunk belongs to
+    pub fn physical_dev(&self) -> &Arc<super::physical_dev::PhysicalDev> {
+        &self.pdev
+    }
+
+    /// Get the start offset of this chunk within the physical device
+    pub fn start_offset(&self) -> u64 {
+        self.chunk_info.chunk_start_offset
+    }
+
+    /// Set the block allocator for this chunk
+    /// SAFETY: This should only be called once during initialization
+    pub fn set_block_allocator(&self, allocator: Box<dyn crate::blkalloc::BlkAllocator>) {
+        unsafe {
+            *self.blk_allocator.get() = Some(allocator);
+        }
+    }
+
+    /// Check if block allocator is set
+    pub fn has_blk_allocator(&self) -> bool {
+        unsafe { (*self.blk_allocator.get()).is_some() }
+    }
+
+    /// Get immutable reference to the block allocator
+    /// 
+    /// # Panics
+    /// Panics if block allocator has not been set (programming error)
+    /// 
+    /// # Safety
+    /// Caller must ensure no mutable access is occurring
+    #[inline]
+    pub fn blk_allocator<'a>(&'a self) -> &'a dyn crate::blkalloc::BlkAllocator {
+        unsafe {
+            (*self.blk_allocator.get())
+                .as_ref()
+                .map(|ba| &**ba as &'a dyn crate::blkalloc::BlkAllocator)
+                .expect("Block allocator not initialized")
+        }
+    }
+
+    /// Get mutable reference to the block allocator
+    /// 
+    /// # Panics
+    /// Panics if block allocator has not been set (programming error)
+    /// 
+    /// # Safety
+    /// Caller must ensure exclusive access
+    #[inline]
+    pub fn blk_allocator_mut<'a>(&'a self) -> &'a mut dyn crate::blkalloc::BlkAllocator {
+        unsafe {
+            (*self.blk_allocator.get())
+                .as_mut()
+                .map(|ba| &mut **ba as &'a mut dyn crate::blkalloc::BlkAllocator)
+                .expect("Block allocator not initialized")
         }
     }
 
@@ -139,10 +201,6 @@ impl Chunk {
         self.chunk_info.chunk_id
     }
 
-    pub fn stream_id(&self) -> u32 {
-        self.stream_id
-    }
-
     pub fn to_string(&self) -> String {
         // Copy packed fields to avoid unaligned references
         let chunk_id = self.chunk_info.chunk_id;
@@ -150,15 +208,21 @@ impl Chunk {
         let chunk_size = self.chunk_info.chunk_size;
         
         format!(
-            "Chunk[id={}, slot={}, stream={}, offset={}, size={}]",
+            "Chunk[id={}, slot={}, offset={}, size={}]",
             chunk_id,
             self.chunk_slot,
-            self.stream_id,
             chunk_start_offset,
             chunk_size
         )
     }
 }
+
+// Safety: Chunk is Sync because:
+// 1. blk_allocator is only set once during initialization (set_block_allocator)
+// 2. After initialization, it's read-only (accessed via blk_allocator())
+// 3. The UnsafeCell is used for interior mutability during init, not concurrent mutation
+// 4. The BlkAllocator trait requires Send + Sync
+unsafe impl Sync for Chunk {}
 
 //
 // ================ Chunk Interval Management ================

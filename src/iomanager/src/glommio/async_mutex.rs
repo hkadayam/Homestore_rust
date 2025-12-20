@@ -23,7 +23,7 @@ unsafe impl<T: Send> Sync for AsyncMutex<T> {}
 
 impl<T> AsyncMutex<T> {
     pub fn new(val: T) -> Self {
-        Self { lockword: AtomicU64::new(0), data: UnsafeCell::new(val), lock_id: iomanager().alloc_lock_id() }
+        Self { lockword: AtomicU64::new(0), data: UnsafeCell::new(val), lock_id: iomgr().alloc_lock_id() }
     }
 
     async fn try_lock_fast(&self) -> bool {
@@ -46,7 +46,7 @@ impl<T> AsyncMutex<T> {
                     Err(v) => word = v,
                 }
             }
-            let wq = iomanager().reactor(rid).wait_queue(self.lock_id);
+            let wq = iomgr().reactor(rid).wait_queue(self.lock_id);
             wq.wait().await;
             if self.try_lock_fast().await {
                 return;
@@ -72,7 +72,7 @@ impl<T> AsyncMutex<T> {
         let rid = waiters_bitmap.trailing_zeros() as usize;
         let mask = !(1u64 << (rid + 1));
         self.lockword.fetch_and(mask, Ordering::AcqRel);
-        iomanager().wake(rid, self.lock_id);
+        iomgr().wake(rid, self.lock_id);
     }
 }
 

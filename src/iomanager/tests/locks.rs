@@ -8,11 +8,11 @@ use std::sync::{
     Arc,
 };
 
-use iomanager::{init_iomanager, AsyncMutex, AsyncRwLock};
+use iomgr::{init_iomgr, AsyncMutex, AsyncRwLock};
 
 // Helper to ensure IOManager initialized exactly once across tests.
 fn ensure_iomanager() {
-    let _ = init_iomanager(4); // ignore error if already initialized
+    let _ = init_iomgr(4); // ignore error if already initialized
 }
 
 #[tokio::test]

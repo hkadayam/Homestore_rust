@@ -17,7 +17,7 @@
  ***************************************************************
  * ***** */
 
-use iomanager::AsyncMutex;
+use iomgr::AsyncMutex;
 
 use crate::bitset::{Bitset, NPOS};
 
@@ -76,10 +76,10 @@ impl IdReserver {
     /// # Returns
     /// Result containing the IdReserver or an error if deserialization fails
     pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
-        use iomanager::IOBuffer;
+        use iomgr::IOBuffer;
         let mut buf = IOBuffer::new(data.len());
         buf.as_mut_slice().copy_from_slice(data);
-        let bitset = Bitset::try_from(buf).map_err(|e| format!("Failed to deserialize bitset: {}", e))?;
+        let (bitset, _set_count) = Bitset::load(buf).map_err(|e| format!("Failed to deserialize bitset: {}", e))?;
 
         Ok(Self { inner: AsyncMutex::new(IdReserverInner { reserved_bits: bitset }) })
     }

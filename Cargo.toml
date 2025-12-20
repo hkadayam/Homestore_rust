@@ -1,8 +1,10 @@
 [workspace]
+resolver = "2"
 members = [
     "src/homestore/sisl",
     "src/homestore",
     "src/iomanager",
+    "src/iomanager_macros",
 ]
 
 [workspace.dependencies]

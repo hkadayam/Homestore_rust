@@ -19,21 +19,28 @@ use std::sync::{Arc, Mutex};
 use super::chunk::Chunk;
 use super::device_metadata::*;
 use super::physical_dev::PhysicalDev;
+use super::virtual_dev::{VirtualDev, VDevParameters};
 use sisl_rust::bitset::Bitset;
 
-/// Device Manager - manages physical and virtual devices
-/// 
-/// This is a simplified initial port focusing on physical device management.
-/// Virtual device support will be added in future iterations.
-pub struct DeviceManager {
-    /// Device information list
-    dev_infos: Vec<DevInfo>,
+/// Mutable state of DeviceManager protected by a single mutex
+struct DeviceManagerState {
+    /// All virtual devices (indexed by vdev_name)
+    all_vdevs: HashMap<String, Arc<VirtualDev>>,
     
-    /// Open flags for HDD devices
-    hdd_open_flags: i32,
+    /// All chunks organized by chunk_id
+    chunks: HashMap<u32, Arc<Chunk>>,
     
-    /// Open flags for SSD devices
-    ssd_open_flags: i32,
+    /// Bitmap to track chunk IDs
+    chunk_id_bm: Bitset,
+    
+    /// All physical devices indexed by pdev_id
+    all_pdevs: HashMap<u32, Arc<PhysicalDev>>,
+    
+    /// Physical devices organized by type
+    pdevs_by_type: HashMap<HSDevType, Vec<Arc<PhysicalDev>>>,
+    
+    /// Current physical device ID counter
+    cur_pdev_id: u32,
     
     /// First block header
     first_blk_hdr: FirstBlockHeader,
@@ -43,88 +50,35 @@ pub struct DeviceManager {
     
     /// Are we booting in degraded mode?
     boot_in_degraded_mode: bool,
-    
-    /// All physical devices (sparse vector, indexed by pdev_id)
-    all_pdevs: HashMap<u32, Arc<Mutex<PhysicalDev>>>,
-    
-    /// Physical devices organized by type
-    pdevs_by_type: HashMap<HSDevType, Vec<Arc<Mutex<PhysicalDev>>>>,
-    
-    /// Current physical device ID counter
-    cur_pdev_id: u32,
-    
-    /// All chunks organized by chunk_id
-    chunks: HashMap<u32, Arc<Chunk>>,
-    
-    /// Bitmap to track chunk IDs
-    chunk_id_bm: Mutex<Bitset>,
-    
-    /// Mutex for vdev operations
-    vdev_mutex: Mutex<()>,
 }
 
-/// First block header structure
-#[derive(Debug, Clone)]
-pub struct FirstBlockHeader {
-    pub gen_number: u64,
-    pub version: u32,
-    pub product_name: String,
-    pub num_pdevs: u32,
-    pub max_vdevs: u32,
-    pub max_system_chunks: u32,
-    pub system_uuid: uuid::Uuid,
-}
-
-impl FirstBlockHeader {
-    pub const CURRENT_SUPERBLOCK_VERSION: u32 = 1;
-    pub const PRODUCT_NAME: &'static str = "HomeStore";
+/// Device Manager - manages physical and virtual devices
+/// 
+/// All mutable state is consolidated in `state` mutex for thread-safe sharing
+pub struct DeviceManager {
+    /// Device information list (immutable after construction)
+    dev_infos: Vec<DevInfo>,
     
-    pub fn new() -> Self {
-        Self {
-            gen_number: 0,
-            version: Self::CURRENT_SUPERBLOCK_VERSION,
-            product_name: Self::PRODUCT_NAME.to_string(),
-            num_pdevs: 0,
-            max_vdevs: 0,
-            max_system_chunks: 0,
-            system_uuid: uuid::Uuid::nil(),
-        }
-    }
-}
-
-impl Default for FirstBlockHeader {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// First block structure (on-disk format)
-#[repr(C)]
-pub struct FirstBlock {
-    pub magic: u64,
-    pub checksum: u32,
-    pub formatting_done: u8,
-    pub hdr: FirstBlockHeader,
-    pub this_pdev_hdr: PDevInfoHeader,
-}
-
-impl FirstBlock {
-    pub const HOMESTORE_MAGIC: u64 = 0x484F4D45535_u64; // "HOMES" shortened to fit u64
-    pub const ATOMIC_FB_SIZE: usize = 512;
+    /// Open flags for HDD devices (immutable)
+    hdd_open_flags: i32,
     
-    pub fn is_valid(&self) -> bool {
-        self.magic == Self::HOMESTORE_MAGIC && self.formatting_done != 0
-    }
+    /// Open flags for SSD devices (immutable)
+    ssd_open_flags: i32,
+    
+    /// Mutable state protected by a single mutex
+    state: Arc<Mutex<DeviceManagerState>>,
 }
 
 impl DeviceManager {
-    /// Create a new DeviceManager
-    pub fn new(devs: Vec<DevInfo>) -> io::Result<Self> {
-        let mut first_time_boot = true;
-        let mut first_blk_hdr = FirstBlockHeader::new();
+    /// Create a new DeviceManager and register it to the global Managers singleton
+    /// 
+    /// Returns a static reference to the registered manager for convenience
+    pub fn new(devs: Vec<DevInfo>) -> io::Result<&'static Self> {
+        let first_time_boot = true;
+        let first_blk_hdr = FirstBlockHeader::new();
         
         // Check if any device has a valid superblock
-        for dev in &devs {
+        for _dev in &devs {
             // TODO: Read first block from device
             // For now, assume first time boot
         }
@@ -132,148 +86,260 @@ impl DeviceManager {
         let hdd_open_flags = determine_open_flags(IoFlag::BufferedIo);
         let ssd_open_flags = determine_open_flags(IoFlag::DirectIo);
         
-        Ok(Self {
+        let mgr = Self {
             dev_infos: devs,
             hdd_open_flags,
             ssd_open_flags,
-            first_blk_hdr,
-            first_time_boot,
-            boot_in_degraded_mode: false,
-            all_pdevs: HashMap::new(),
-            pdevs_by_type: HashMap::new(),
-            cur_pdev_id: 0,
-            chunks: HashMap::new(),
-            chunk_id_bm: Mutex::new(Bitset::new(MAX_CHUNKS_IN_SYSTEM as u64, 0)),
-            vdev_mutex: Mutex::new(()),
-        })
+            state: Arc::new(Mutex::new(DeviceManagerState {
+                all_vdevs: HashMap::new(),
+                chunks: HashMap::new(),
+                chunk_id_bm: Bitset::new(MAX_CHUNKS_IN_SYSTEM as u64, 0),
+                all_pdevs: HashMap::new(),
+                pdevs_by_type: HashMap::new(),
+                cur_pdev_id: 0,
+                first_blk_hdr,
+                first_time_boot,
+                boot_in_degraded_mode: false,
+            })),
+        };
+        
+        // Register to global Managers singleton
+        crate::common::managers::Managers::init_device_mgr(mgr);
+        
+        // Return reference from global singleton
+        Ok(crate::common::managers::device_mgr())
     }
     
     /// Check if this is the first time boot
     pub fn is_first_time_boot(&self) -> bool {
-        self.first_time_boot
+        self.state.lock().unwrap().first_time_boot
     }
     
     /// Check if booting in degraded mode
     pub fn is_boot_in_degraded_mode(&self) -> bool {
-        self.boot_in_degraded_mode
+        self.state.lock().unwrap().boot_in_degraded_mode
     }
     
     /// Format all devices
-    pub async fn format_devices(&mut self) -> io::Result<()> {
-        self.first_blk_hdr.gen_number += 1;
-        self.first_blk_hdr.version = FirstBlockHeader::CURRENT_SUPERBLOCK_VERSION;
-        self.first_blk_hdr.num_pdevs = self.dev_infos.len() as u32;
-        self.first_blk_hdr.max_vdevs = MAX_VDEVS_IN_SYSTEM;
-        self.first_blk_hdr.max_system_chunks = MAX_CHUNKS_IN_SYSTEM;
-        self.first_blk_hdr.system_uuid = uuid::Uuid::new_v4();
+    pub async fn format_devices(&self) -> io::Result<()> {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.first_blk_hdr.gen_number += 1;
+            state.first_blk_hdr.version = FirstBlockHeader::CURRENT_SUPERBLOCK_VERSION;
+            state.first_blk_hdr.num_pdevs = self.dev_infos.len() as u32;
+            state.first_blk_hdr.max_vdevs = MAX_VDEVS_IN_SYSTEM;
+            state.first_blk_hdr.max_system_chunks = MAX_CHUNKS_IN_SYSTEM;
+            state.first_blk_hdr.set_system_uuid(uuid::Uuid::new_v4());
+        }
         
         // Format each physical device
         let dev_infos = self.dev_infos.clone();
         for dinfo in &dev_infos {
-            let pdev_info = self.create_pdev_info(dinfo)?;
             let oflags = self.device_open_flags(&dinfo.dev_name);
             
-            let pdev = PhysicalDev::new(dinfo.clone(), oflags, pdev_info).await?;
-            pdev.format_chunks().await?;
+            let pdev_id = {
+                let mut state = self.state.lock().unwrap();
+                let id = state.cur_pdev_id;
+                state.cur_pdev_id += 1;
+                id
+            };
+
+            let pdev_arc = PhysicalDev::create(dinfo.clone(), oflags, pdev_id).await?;
+            let pdev_id = pdev_arc.pdev_id();
             
-            let pdev_id = pdev.pdev_id();
-            let pdev_arc = Arc::new(Mutex::new(pdev));
-            
-            // Add to type map
-            self.pdevs_by_type
+            // Add to state
+            let mut state = self.state.lock().unwrap();
+            state.pdevs_by_type
                 .entry(dinfo.dev_type)
                 .or_insert_with(Vec::new)
                 .push(Arc::clone(&pdev_arc));
-            
-            // Add to all pdevs
-            self.all_pdevs.insert(pdev_id, pdev_arc);
+            state.all_pdevs.insert(pdev_id, pdev_arc);
         }
         
         Ok(())
     }
     
     /// Load existing devices
-    pub async fn load_devices(&mut self) -> io::Result<()> {
-        if self.first_blk_hdr.num_pdevs != self.dev_infos.len() as u32 {
-            eprintln!(
-                "WARN: Homestore formatted with {} devices, but restarted with {} devices",
-                self.first_blk_hdr.num_pdevs,
-                self.dev_infos.len()
-            );
-            self.boot_in_degraded_mode = true;
-        }
-        
-        let dev_infos = self.dev_infos.clone();
-        for dinfo in &dev_infos {
-            // TODO: Read first block and validate
-            let pdev_info = self.create_pdev_info(dinfo)?;
-            let oflags = self.device_open_flags(&dinfo.dev_name);
-            
-            let pdev = PhysicalDev::new(dinfo.clone(), oflags, pdev_info).await?;
-            let pdev_id = pdev.pdev_id();
-            let pdev_arc = Arc::new(Mutex::new(pdev));
-            
-            // Add to type map
-            self.pdevs_by_type
-                .entry(dinfo.dev_type)
-                .or_insert_with(Vec::new)
-                .push(Arc::clone(&pdev_arc));
-            
-            // Add to all pdevs
-            self.all_pdevs.insert(pdev_id, pdev_arc);
-        }
-        
-        // TODO: Load vdevs
-        self.load_chunks().await?;
-        
-        Ok(())
-    }
-    
-    /// Load chunks from all physical devices
-    async fn load_chunks(&mut self) -> io::Result<()> {
-        for (_pdev_id, pdev_arc) in &self.all_pdevs {
-            let pdev = pdev_arc.lock().unwrap();
-            let chunks = pdev.load_chunks_sync()?;
-            
-            for chunk in chunks {
-                let chunk_id = chunk.chunk_id();
-                self.chunk_id_bm.lock().unwrap().set_bit(chunk_id as u64);
-                self.chunks.insert(chunk_id, chunk);
+    pub async fn load_devices(&self) -> io::Result<()> {
+        {
+            let mut state = self.state.lock().unwrap();
+            let num_pdevs = state.first_blk_hdr.num_pdevs;
+            if num_pdevs != self.dev_infos.len() as u32 {
+                eprintln!(
+                    "WARN: Homestore formatted with {} devices, but restarted with {} devices",
+                    num_pdevs,
+                    self.dev_infos.len()
+                );
+                state.boot_in_degraded_mode = true;
             }
         }
         
+        // Load all physical devices
+        let dev_infos = self.dev_infos.clone();
+        for dinfo in &dev_infos {
+            let oflags = self.device_open_flags(&dinfo.dev_name);
+            
+            let pdev_id = {
+                let mut state = self.state.lock().unwrap();
+                let id = state.cur_pdev_id;
+                state.cur_pdev_id += 1;
+                id
+            };
+
+            let pdev_arc = PhysicalDev::load(dinfo.clone(), oflags, pdev_id).await?;
+            let pdev_id = pdev_arc.pdev_id();
+            
+            // Add to state
+            let mut state = self.state.lock().unwrap();
+            state.pdevs_by_type
+                .entry(dinfo.dev_type)
+                .or_insert_with(Vec::new)
+                .push(Arc::clone(&pdev_arc));
+            state.all_pdevs.insert(pdev_id, pdev_arc);
+        }
+        
+        // Load all virtual devices
+        self.load_vdevs().await?;
+       
         Ok(())
     }
     
+    /// Create a virtual device
+    pub async fn create_vdev(&self, params: VDevParameters) -> io::Result<Arc<VirtualDev>> {
+        // Get pdevs by device type
+        let pdevs = self.get_pdevs_by_dev_type(params.dev_type);
+        if pdevs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("No physical devices of type {:?} available", params.dev_type)));
+        }
+        
+        // Lock state once for vdev_id
+        let vdev_id = {
+            let state = self.state.lock().unwrap();
+            state.all_vdevs.len() as u32
+        };
+        
+        // Create chunk ID allocator callback (Arc is Send + Sync)
+        let state = Arc::clone(&self.state);
+        let allocate_chunk_id = move || {
+            let mut guard = state.lock().unwrap();
+            let id = guard.chunk_id_bm.get_next_reset_bit(0);
+            if id == sisl_rust::bitset::NPOS {
+                None
+            } else {
+                guard.chunk_id_bm.set_bit(id);
+                Some(id as u32)
+            }
+        };
+        
+        // Create the virtual device
+        let vdev = VirtualDev::create(params, vdev_id, &pdevs, allocate_chunk_id).await?;
+        let vdev_arc = Arc::new(vdev);
+        
+        // Store in map
+        self.state.lock().unwrap().all_vdevs.insert(vdev_arc.name().to_string(), Arc::clone(&vdev_arc));
+        
+        println!("Created virtual device '{}' with id {}", vdev_arc.name(), vdev_id);
+        Ok(vdev_arc)
+    }
+
+    /// Load all virtual devices from super blocks
+    async fn load_vdevs(&self) -> io::Result<()> {
+        // Get first pdev
+        let first_pdev = {
+            let state = self.state.lock().unwrap();
+            state.all_pdevs.values().next().cloned()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No physical devices loaded"))?
+        };
+        
+        for vdev_id in 0..HsSuperBlk::MAX_VDEVS_IN_SYSTEM {
+            let vdev_info = Self::read_vdev_info(&first_pdev, vdev_id).await?;
+            if !vdev_info.is_allocated() {
+                continue;
+            }
+            
+            println!("Loading VirtualDev id={} name={}", vdev_id, vdev_info.get_name());
+            
+            // Load VirtualDev from vdev_info
+            let mut vdev = VirtualDev::load(vdev_info);
+            
+            // Collect all chunks for this vdev from all pdevs
+            let all_pdevs = {
+                let state = self.state.lock().unwrap();
+                state.all_pdevs.values().cloned().collect::<Vec<_>>()
+            };
+            
+            for pdev in &all_pdevs {
+                let chunks = pdev.get_chunks_for_vdev(vdev_id).await;
+                for chunk in chunks {
+                    vdev.add_chunk(chunk)?;
+                }
+            }
+            
+            // Initialize chunk selector after all chunks are added
+            vdev.create_chunk_selector();
+            
+            // Store the vdev by name
+            let vdev_name = vdev.name().to_string();
+            self.state.lock().unwrap().all_vdevs.insert(vdev_name, Arc::new(vdev));
+        }
+        
+        println!("Loaded {} virtual device(s)", self.state.lock().unwrap().all_vdevs.len());
+        Ok(())
+    }
+    
+    /// Read VDevInfo from a physical device's super block
+    async fn read_vdev_info(pdev: &Arc<PhysicalDev>, vdev_id: u32) -> io::Result<VDevInfo> {
+        use iomgr::IOBuffer;
+        
+        let offset = VDevInfo::vdev_sb_offset(vdev_id);
+        let buf = IOBuffer::new(VDevInfo::SIZE);
+        let (res, buf) = pdev.read(buf, offset).await;
+        res?;
+        
+        // Deserialize VDevInfo from buffer
+        let vdev_info = unsafe {
+            std::ptr::read(buf.as_slice().as_ptr() as *const VDevInfo)
+        };
+        
+        Ok(vdev_info)
+    }
+       
     /// Close all devices
-    pub fn close_devices(&self) {
-        for (_pdev_id, pdev_arc) in &self.all_pdevs {
-            let pdev = pdev_arc.lock().unwrap();
-            pdev.close_device();
+    pub async fn close_devices(&self) {
+        let all_pdevs = {
+            let state = self.state.lock().unwrap();
+            state.all_pdevs.values().cloned().collect::<Vec<_>>()
+        };
+        for pdev in &all_pdevs {
+            pdev.close_device().await;
         }
     }
     
     /// Get physical devices by type
-    pub fn get_pdevs_by_dev_type(&self, dtype: HSDevType) -> Vec<Arc<Mutex<PhysicalDev>>> {
-        self.pdevs_by_type.get(&dtype).cloned().unwrap_or_default()
+    pub fn get_pdevs_by_dev_type(&self, dtype: HSDevType) -> Vec<Arc<PhysicalDev>> {
+        self.state.lock().unwrap().pdevs_by_type.get(&dtype).cloned().unwrap_or_default()
     }
     
     /// Get total capacity
     pub fn total_capacity(&self) -> u64 {
-        self.all_pdevs
+        let state = self.state.lock().unwrap();
+        state.all_pdevs
             .values()
-            .map(|pdev| pdev.lock().unwrap().data_size())
+            .map(|pdev| pdev.data_size())
             .sum()
     }
     
     /// Get total capacity for a specific device type
     pub fn total_capacity_by_type(&self, dtype: HSDevType) -> u64 {
-        self.pdevs_by_type
+        let state = self.state.lock().unwrap();
+        state.pdevs_by_type
             .get(&dtype)
             .map(|pdevs| {
                 pdevs
                     .iter()
-                    .map(|pdev| pdev.lock().unwrap().data_size())
+                    .map(|pdev| pdev.data_size())
                     .sum()
             })
             .unwrap_or(0)
@@ -283,7 +349,7 @@ impl DeviceManager {
     pub fn atomic_page_size(&self, dtype: HSDevType) -> u32 {
         self.pdevs_by_type_internal(dtype)
             .first()
-            .map(|pdev| pdev.lock().unwrap().atomic_page_size())
+            .map(|pdev| pdev.atomic_page_size())
             .unwrap_or(512)
     }
     
@@ -291,7 +357,7 @@ impl DeviceManager {
     pub fn optimal_page_size(&self, dtype: HSDevType) -> u32 {
         self.pdevs_by_type_internal(dtype)
             .first()
-            .map(|pdev| pdev.lock().unwrap().optimal_page_size())
+            .map(|pdev| pdev.optimal_page_size())
             .unwrap_or(4096)
     }
     
@@ -299,39 +365,21 @@ impl DeviceManager {
     pub fn align_size(&self, dtype: HSDevType) -> u32 {
         self.pdevs_by_type_internal(dtype)
             .first()
-            .map(|pdev| pdev.lock().unwrap().align_size())
+            .map(|pdev| pdev.align_size())
             .unwrap_or(512)
     }
     
     /// Get chunk by ID
     pub fn get_chunk(&self, chunk_id: u32) -> Option<Arc<Chunk>> {
-        self.chunks.get(&chunk_id).cloned()
+        self.state.lock().unwrap().chunks.get(&chunk_id).cloned()
     }
     
+    /// Get virtual device by name
+    pub fn get_vdev(&self, vdev_name: &str) -> Option<Arc<VirtualDev>> {
+        self.state.lock().unwrap().all_vdevs.get(vdev_name).map(Arc::clone)
+    }
+       
     /// Create physical device info
-    fn create_pdev_info(&mut self, dinfo: &DevInfo) -> io::Result<PDevInfoHeader> {
-        let pdev_id = self.cur_pdev_id;
-        self.cur_pdev_id += 1;
-        
-        // Calculate sizes
-        let data_offset = 8192; // Placeholder
-        let mirror_super_block = false;
-        
-        let dev_attr = DevAttributes {
-            phys_page_size: 512,
-            align_size: 512,
-            atomic_phys_page_size: 512,
-            num_streams: 1,
-        };
-        
-        Ok(PDevInfoHeader {
-            pdev_id,
-            data_offset,
-            mirror_super_block,
-            dev_attr,
-        })
-    }
-    
     /// Get device open flags
     fn device_open_flags(&self, _devname: &str) -> i32 {
         // TODO: Check if HDD or SSD
@@ -339,10 +387,11 @@ impl DeviceManager {
     }
     
     /// Internal helper to get pdevs by type
-    fn pdevs_by_type_internal(&self, dtype: HSDevType) -> Vec<Arc<Mutex<PhysicalDev>>> {
-        self.pdevs_by_type
+    fn pdevs_by_type_internal(&self, dtype: HSDevType) -> Vec<Arc<PhysicalDev>> {
+        let state = self.state.lock().unwrap();
+        state.pdevs_by_type
             .get(&dtype)
-            .or_else(|| self.pdevs_by_type.get(&HSDevType::Data))
+            .or_else(|| state.pdevs_by_type.get(&HSDevType::Data))
             .cloned()
             .unwrap_or_default()
     }
@@ -381,15 +430,6 @@ fn determine_open_flags(oflags: IoFlag) -> i32 {
 pub const MAX_VDEVS_IN_SYSTEM: u32 = 65536;
 pub const MAX_CHUNKS_IN_SYSTEM: u32 = 16777216; // 16M chunks
 
-// Helper to load chunks synchronously (placeholder)
-impl PhysicalDev {
-    fn load_chunks_sync(&self) -> io::Result<Vec<Arc<Chunk>>> {
-        // This is a placeholder - in reality we'd need async support here
-        // or refactor to use the existing load_chunks callback pattern
-        Ok(Vec::new())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,8 +437,18 @@ mod tests {
     #[test]
     fn test_first_block_header() {
         let hdr = FirstBlockHeader::new();
-        assert_eq!(hdr.version, FirstBlockHeader::CURRENT_SUPERBLOCK_VERSION);
-        assert_eq!(hdr.product_name, "HomeStore");
+        
+        // Copy packed fields to avoid unaligned references
+        let version = hdr.version;
+        let product_name = hdr.product_name;
+        
+        assert_eq!(version, FirstBlockHeader::CURRENT_SUPERBLOCK_VERSION);
+        
+        // Compare product_name byte array with string
+        let product_name_str = std::str::from_utf8(&product_name)
+            .unwrap()
+            .trim_end_matches('\0');
+        assert_eq!(product_name_str, "HomeStore4x");
     }
     
     #[test]

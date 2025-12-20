@@ -19,7 +19,7 @@
 
 use std::{fmt, marker::PhantomData};
 
-use iomanager::IOBuffer;
+use iomgr::IOBuffer;
 use zerocopy::{IntoBytes, Ref};
 
 use crate::bitword::BitStorage;
@@ -57,8 +57,10 @@ pub struct BitsetSerialized {
     pub skip_bits: u64,
     /// Number of 64-bit words following this header
     pub word_count: u64,
-    /// Padding to ensure proper alignment for following words
-    pub _padding: [u8; 8],
+    /// Number of set bits in the bitset
+    /// NOTE: This field is NOT automatically updated by bitset operations.
+    /// It must be manually updated by the user via establish_set_count().
+    pub set_count: u64,
     // Note: The actual bit words follow this structure in memory
 }
 
@@ -101,15 +103,6 @@ pub type Bitset = BitsetImpl<UnsafeBits<u64>>;
 /// serialization
 pub type AtomicBitset = BitsetImpl<SafeBits>;
 
-// Implementation for cloning - creates a new buffer copy using IOBuffer
-impl<T: BitStorage<WordType = u64> + Clone> Clone for BitsetImpl<T> {
-    fn clone(&self) -> Self {
-        let mut new_buf = IOBuffer::new(self.data.len());
-        new_buf.as_mut_slice().copy_from_slice(self.data.as_slice());
-        Self { data: new_buf, _phantom: PhantomData }
-    }
-}
-
 impl<T: BitStorage<WordType = u64> + Clone + From<u64>> BitsetImpl<T> {
     const WORD_SIZE: u64 = 64;
 
@@ -131,7 +124,7 @@ impl<T: BitStorage<WordType = u64> + Clone + From<u64>> BitsetImpl<T> {
             nbits,
             skip_bits: 0,
             word_count: word_count as u64,
-            _padding: [0; 8],
+            set_count: 0,
         };
 
         // Copy header bytes safely
@@ -165,17 +158,10 @@ impl<T: BitStorage<WordType = u64> + Clone + From<u64>> BitsetImpl<T> {
     pub fn get_id(&self) -> u64 { self.header().id }
 
     pub fn set_id(&mut self, id: u64) {
-        let header = self.header();
-        let new_header = BitsetSerialized {
-            magic: header.magic,
-            version: header.version,
-            id,
-            nbits: header.nbits,
-            skip_bits: header.skip_bits,
-            word_count: header.word_count,
-            _padding: header._padding,
-        };
-        self.header_mut().copy_from_slice(new_header.as_bytes());
+        let header_ptr = self.data.as_mut_slice().as_mut_ptr() as *mut BitsetSerialized;
+        unsafe {
+            (*header_ptr).id = id;
+        }
     }
 
     pub fn size(&self) -> u64 {
@@ -191,17 +177,10 @@ impl<T: BitStorage<WordType = u64> + Clone + From<u64>> BitsetImpl<T> {
     fn calculate_word_count(nbits: u64) -> usize { ((nbits + 63) / 64) as usize }
 
     fn set_skip_bits(&mut self, skip_bits: u64) {
-        let header = self.header();
-        let new_header = BitsetSerialized {
-            magic: header.magic,
-            version: header.version,
-            id: header.id,
-            nbits: header.nbits,
-            skip_bits,
-            word_count: header.word_count,
-            _padding: header._padding,
-        };
-        self.header_mut().copy_from_slice(new_header.as_bytes());
+        let header_ptr = self.data.as_mut_slice().as_mut_ptr() as *mut BitsetSerialized;
+        unsafe {
+            (*header_ptr).skip_bits = skip_bits;
+        }
     }
 
     fn word_count(&self) -> usize { self.header().word_count as usize }
@@ -355,6 +334,29 @@ impl<T: BitStorage<WordType = u64> + Clone + From<u64>> BitsetImpl<T> {
         count
     }
 
+    /// Establish (update) the set_count field in the serialized header.
+    /// 
+    /// # Arguments
+    /// * `count` - Optional count value:
+    ///   - `Some(n)` - Use the provided count value directly
+    ///   - `None` - Calculate count by calling get_set_count() on entire bitset
+    /// 
+    /// # Note
+    /// This method modifies the serialized header's set_count field. The set_count
+    /// is NOT automatically maintained by bitset operations and must be explicitly
+    /// updated by calling this method when needed.
+    pub fn establish_set_count(&mut self, count: Option<usize>) {
+        let set_count = match count {
+            Some(n) => n as u64,
+            None => self.get_set_count(0, None),
+        };
+
+        let header_ptr = self.data.as_mut_slice().as_mut_ptr() as *mut BitsetSerialized;
+        unsafe {
+            (*header_ptr).set_count = set_count;
+        }
+    }
+
     pub fn is_bits_set(&self, start: u64, nbits: u64) -> bool { self.is_bits_set_reset(start, nbits, true) }
 
     pub fn is_bits_reset(&self, start: u64, nbits: u64) -> bool { self.is_bits_set_reset(start, nbits, false) }
@@ -433,18 +435,11 @@ impl<T: BitStorage<WordType = u64> + Clone + From<u64>> BitsetImpl<T> {
 
         // If shrinking or staying the same size, just update the header
         if new_total_nbits <= self.nbits() {
-            // Update nbits in header safely
-            let header = self.header();
-            let new_header = BitsetSerialized {
-                magic: header.magic,
-                version: header.version,
-                id: header.id,
-                nbits: new_total_nbits,
-                skip_bits: header.skip_bits,
-                word_count: header.word_count,
-                _padding: header._padding,
-            };
-            self.header_mut().copy_from_slice(new_header.as_bytes());
+            // Update nbits in header directly
+            let header_ptr = self.data.as_mut_slice().as_mut_ptr() as *mut BitsetSerialized;
+            unsafe {
+                (*header_ptr).nbits = new_total_nbits;
+            }
 
             // Set the new bits if value is true and we're expanding within existing
             // capacity
@@ -463,10 +458,12 @@ impl<T: BitStorage<WordType = u64> + Clone + From<u64>> BitsetImpl<T> {
             self.data.resize(new_size);
         }
 
-        // Update header in-place (much more efficient than copying)
-        let header_mut = self.header_mut();
-        header_mut[16..24].copy_from_slice(&new_total_nbits.to_le_bytes()); // nbits field
-        header_mut[32..40].copy_from_slice(&(new_word_count as u64).to_le_bytes()); // word_count field
+        // Update header fields directly
+        let header_ptr = self.data.as_mut_slice().as_mut_ptr() as *mut BitsetSerialized;
+        unsafe {
+            (*header_ptr).nbits = new_total_nbits;
+            (*header_ptr).word_count = new_word_count as u64;
+        }
 
         // Set the new bits if value is true and we're expanding
         if value && new_nbits > old_size {
@@ -642,7 +639,8 @@ impl<T: BitStorage<WordType = u64> + Clone + From<u64>> BitsetImpl<T> {
 
         let mut data = IOBuffer::new(file_size);
         file.read_exact(data.as_mut_slice())?;
-        Ok(Self::try_from(data)?)
+        let (bitset, _set_count) = Self::load(data)?;
+        Ok(bitset)
     }
 
     /// Get the size required for serialization (the data size)
@@ -652,9 +650,16 @@ impl<T: BitStorage<WordType = u64> + Clone + From<u64>> BitsetImpl<T> {
     pub fn buffer(&self) -> &IOBuffer { &self.data }
 }
 
-impl<T: BitStorage<WordType = u64> + Clone + From<u64>> core::convert::TryFrom<IOBuffer> for BitsetImpl<T> {
-    type Error = &'static str;
-    fn try_from(data: IOBuffer) -> Result<Self, Self::Error> {
+impl<T: BitStorage<WordType = u64> + Clone + From<u64>> BitsetImpl<T> {
+    /// Load a bitset from an IOBuffer containing serialized bitset data
+    /// 
+    /// # Arguments
+    /// * `data` - IOBuffer containing BitsetSerialized header followed by bit words
+    /// 
+    /// # Returns
+    /// * `Ok((BitsetImpl, set_count))` - Successfully loaded bitset and the set_count from header
+    /// * `Err(&'static str)` - Error message if validation fails
+    pub fn load(data: IOBuffer) -> Result<(Self, u64), &'static str> {
         if data.len() < std::mem::size_of::<BitsetSerialized>() {
             return Err("Buffer too small");
         }
@@ -671,7 +676,8 @@ impl<T: BitStorage<WordType = u64> + Clone + From<u64>> core::convert::TryFrom<I
         if data.len() < expected_size {
             return Err("Buffer too small for data");
         }
-        Ok(Self { data, _phantom: PhantomData })
+        let set_count = header_ref.set_count;
+        Ok((Self { data, _phantom: PhantomData }, set_count))
     }
 }
 
@@ -774,10 +780,10 @@ mod tests {
         // Get the data (this IS the serialization)
         let data_slice = original.data().to_vec();
 
-        // Reconstruct bitset from raw serialization (zero-copy) using TryFrom
+        // Reconstruct bitset from raw serialization (zero-copy) using load()
         let mut new_data = IOBuffer::new(data_slice.len());
         new_data.as_mut_slice().copy_from_slice(&data_slice);
-        let loaded = TestBitset::try_from(new_data).unwrap();
+        let (loaded, _set_count) = TestBitset::load(new_data).unwrap();
 
         // Verify all data matches
         assert_eq!(loaded.get_id(), 12345);

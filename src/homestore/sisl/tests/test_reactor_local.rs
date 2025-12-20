@@ -23,7 +23,7 @@ fn test_reactor_local_compilation() {
     // testing compilation and API surface here.
     //
     // In real usage:
-    // 1. Initialize IOManager: iomanager::init_iomanager(num_cpus).unwrap();
+    // 1. Initialize IOManager: iomgr::init_iomgr(num_cpus).unwrap();
     // 2. Create ReactorLocal: let counter = ReactorLocal::new(|| 0u64);
     // 3. Access from reactor: *counter.get() += 1;
     // 4. Collect values: counter.collect().await;

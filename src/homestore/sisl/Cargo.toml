@@ -16,7 +16,7 @@ zerocopy = { version = "0.8", features = ["derive"] }
 serde_json = "1.0"
 crossbeam-epoch = "0.9"
 left-right = "0.11"
-iomanager = { path = "../../iomanager" }
+iomgr = { path = "../../iomanager" }
 tokio = { version = "1.37", features = ["macros", "rt-multi-thread", "sync"] }
 # simd_aligned = "0.6"  # Optional: for high-performance SIMD scenarios
 

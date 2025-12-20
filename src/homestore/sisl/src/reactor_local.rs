@@ -31,7 +31,7 @@
 //! use sisl_rust::reactor_local::ReactorLocal;
 //!
 //! // IOManager must be initialized first
-//! // iomanager::init_iomanager(num_cpus).unwrap();
+//! // iomgr::init_iomgr(num_cpus).unwrap();
 //!
 //! let local = ReactorLocal::<u64>::new(|| 0);
 //!
@@ -44,6 +44,7 @@
 //! ```
 
 use std::{cell::UnsafeCell, sync::Arc};
+use iomgr::iomgr;
 
 /// Inner data structure holding the per-reactor values.
 struct ReactorLocalInner<T>
@@ -136,7 +137,7 @@ where
     where
         F: Fn() -> T,
     {
-        let num_reactors = iomanager::iomanager().num_reactors();
+        let num_reactors = iomgr().num_reactors();
         let mut reactor_values = Vec::with_capacity(num_reactors);
         for _ in 0..num_reactors {
             reactor_values.push(UnsafeCell::new(init()));
@@ -163,7 +164,7 @@ where
     /// ```
     #[inline]
     pub fn get(&self) -> &mut T {
-        let rid = iomanager::iomanager().current_reactor_id();
+        let rid = iomgr().current_reactor_id();
         unsafe { &mut *self.inner.reactor_values[rid].get() }
     }
 
@@ -206,7 +207,7 @@ where
     /// The caller must ensure that the target reactor is not currently
     /// accessing its value. This is primarily intended for use in
     /// collection/aggregation scenarios where coordination is externally
-    /// guaranteed (e.g., via spawn_on_all_sequential).
+    /// guaranteed (e.g., via run_on_all_sequential).
     ///
     /// # Arguments
     ///
@@ -225,7 +226,7 @@ where
 
     /// Collect all reactor values into a Vec.
     ///
-    /// This method uses IOManager's `spawn_on_all_sequential` to execute
+    /// This method uses IOManager's `run_on_all_sequential` to execute
     /// collection on each reactor sequentially, cloning each reactor's
     /// value. The original values remain unchanged.
     ///
@@ -247,8 +248,8 @@ where
         T: Clone,
     {
         let inner = self.inner.clone();
-        iomanager::iomanager()
-            .spawn_on_all_sequential(move |rid| {
+        iomgr()
+            .spawn_waitable_all(move |rid| {
                 let inner = inner.clone();
                 async move {
                     let value_ptr = inner.reactor_values[rid].get();
@@ -292,7 +293,7 @@ where
 
     /// Reset all reactor values using the provided initializer.
     ///
-    /// This uses `spawn_on_all_sequential` to reset each reactor's value on its
+    /// This uses `run_on_all_sequential` to reset each reactor's value on its
     /// own thread.
     ///
     /// # Arguments
@@ -315,8 +316,8 @@ where
     {
         let inner = self.inner.clone();
         let init = Arc::new(init);
-        iomanager::iomanager()
-            .spawn_on_all_sequential(move |rid| {
+        iomgr()
+            .spawn_waitable_all(move |rid| {
                 let inner = inner.clone();
                 let init = init.clone();
                 async move {

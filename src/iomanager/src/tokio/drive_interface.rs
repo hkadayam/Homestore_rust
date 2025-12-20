@@ -7,10 +7,12 @@ pub struct IOBuffer(pub aligned_vec::AVec<u8, aligned_vec::RuntimeAlign>);
 
 impl IOBuffer {
     pub fn new(size: usize) -> Self {
-        // Allocate with runtime alignment (e.g., page sized) then resize to requested
-        // size.
-        let mut v = aligned_vec::AVec::<u8, aligned_vec::RuntimeAlign>::new(4096);
-        v.resize(size, 0u8);
+        // Round up size to alignment boundary (4096) to maintain alignment guarantees
+        const ALIGNMENT: usize = 4096;
+        let aligned_size = ((size + ALIGNMENT - 1) / ALIGNMENT) * ALIGNMENT;
+        
+        let mut v = aligned_vec::AVec::<u8, aligned_vec::RuntimeAlign>::new(ALIGNMENT);
+        v.resize(aligned_size, 0u8);
         Self(v)
     }
     pub fn len(&self) -> usize { self.0.len() }
@@ -19,7 +21,10 @@ impl IOBuffer {
     pub fn alignment(&self) -> usize { self.0.alignment() }
     pub fn resize(&mut self, new_len: usize) {
         if new_len != self.len() {
-            self.0.resize(new_len, 0u8);
+            // Round up to alignment boundary to maintain alignment guarantees
+            const ALIGNMENT: usize = 4096;
+            let aligned_size = ((new_len + ALIGNMENT - 1) / ALIGNMENT) * ALIGNMENT;
+            self.0.resize(aligned_size, 0u8);
         }
     }
 }
@@ -43,12 +48,14 @@ pub struct IoDevice {
     file: Arc<TokioFile>,
     dev_id: u32,
     dev_name: String,
+    is_block_device: bool,
 }
 
 impl IoDevice {
     pub fn dev_id(&self) -> u32 { self.dev_id }
     pub fn dev_name(&self) -> &str { &self.dev_name }
     pub fn file(&self) -> &TokioFile { &self.file }
+    pub fn is_block_device(&self) -> bool { self.is_block_device }
 }
 
 pub struct DriveInterface {}
@@ -62,17 +69,25 @@ impl Default for DriveInterface {
 }
 
 impl DriveInterface {
-    pub async fn open_dev(devname: &str, oflags: i32) -> io::Result<Arc<IoDevice>> {
+    pub async fn open_dev(devname: String, oflags: i32) -> io::Result<Arc<IoDevice>> {
         use std::fs::OpenOptions as StdOpenOptions;
         #[cfg(unix)]
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, FileTypeExt};
+        
         #[cfg(unix)]
-        let std_file = StdOpenOptions::new().read(true).write(true).custom_flags(oflags).open(devname)?;
+        let std_file = StdOpenOptions::new().read(true).write(true).custom_flags(oflags).open(&devname)?;
         #[cfg(not(unix))]
-        let std_file = StdOpenOptions::new().read(true).write(true).open(devname)?;
+        let std_file = StdOpenOptions::new().read(true).write(true).open(&devname)?;
+        
+        // Detect if this is a block device
+        #[cfg(unix)]
+        let is_block_device = std_file.metadata()?.file_type().is_block_device();
+        #[cfg(not(unix))]
+        let is_block_device = false;
+        
         let file = TokioFile::from_std(std_file);
         let dev_id = devname.as_bytes().iter().map(|&b| b as u32).sum();
-        Ok(Arc::new(IoDevice { file: Arc::new(file), dev_id, dev_name: devname.to_string() }))
+        Ok(Arc::new(IoDevice { file: Arc::new(file), dev_id, dev_name: devname, is_block_device }))
     }
 
     pub async fn get_size(iodev: &IoDevice) -> io::Result<u64> { Ok(iodev.file.metadata().await?.len()) }
@@ -137,6 +152,65 @@ impl DriveInterface {
     }
 
     pub async fn write_zero(&self, iodev: &IoDevice, size: u64, offset: u64) -> io::Result<usize> {
+        // On Linux with block devices, try to use BLKZEROOUT ioctl for efficiency
+        #[cfg(target_os = "linux")]
+        if iodev.is_block_device {
+            return self.write_zero_ioctl(iodev, size, offset).await;
+        }
+        
+        // Fallback: write actual zeros
+        self.write_zero_buffer(iodev, size, offset).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn write_zero_ioctl(&self, iodev: &IoDevice, size: u64, offset: u64) -> io::Result<usize> {
+        use std::os::unix::io::AsRawFd;
+        
+        const BLKZEROOUT: u64 = 0x127f; // ioctl number for BLKZEROOUT
+        const MAX_WRITE_ZERO_CHUNK: u64 = 1024 * 1024 * 1024; // 1GB chunks
+        
+        let fd = iodev.file.as_raw_fd();
+        let mut remaining = size;
+        let mut current_offset = offset;
+        let original_size = size;
+        
+        while remaining > 0 {
+            let chunk_size = remaining.min(MAX_WRITE_ZERO_CHUNK);
+            let range = [current_offset, chunk_size];
+            
+            // Perform ioctl in blocking thread pool
+            let fd_copy = fd;
+            let result = tokio::task::spawn_blocking(move || {
+                unsafe {
+                    let ret = libc::ioctl(fd_copy, BLKZEROOUT as libc::c_ulong, &range as *const [u64; 2]);
+                    if ret != 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                }
+            }).await;
+            
+            match result {
+                Ok(Ok(())) => {
+                    current_offset += chunk_size;
+                    remaining -= chunk_size;
+                }
+                Ok(Err(e)) => {
+                    eprintln!("BLKZEROOUT ioctl failed at offset={}, falling back to buffer write: {}", current_offset, e);
+                    // Fall back to writing zeros
+                    return self.write_zero_buffer(iodev, size, offset).await;
+                }
+                Err(e) => {
+                    return Err(io::Error::new(io::ErrorKind::Other, format!("Task join error: {}", e)));
+                }
+            }
+        }
+        
+        Ok(original_size as usize)
+    }
+
+    async fn write_zero_buffer(&self, iodev: &IoDevice, size: u64, offset: u64) -> io::Result<usize> {
         let mut buf = IOBuffer::new(size as usize);
         for b in buf.as_mut_slice().iter_mut() {
             *b = 0;

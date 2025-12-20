@@ -35,12 +35,17 @@ chain_width = 100
 # Format macro bodies (avoids style drift inside macro invocations)
 format_macro_bodies = true
 
+# Skip formatting for specific macros
+skip_macro_invocations = ["println", "format"]
+
 # Force Unix newlines for cross-platform consistency
 newline_style = "Unix"
 
 # Unstable features (requires nightly rustfmt)
 unstable_features = true
 fn_single_line = true
+format_strings = false
+short_array_element_width_threshold = 20
 
 # Allow packing function/macro arguments on fewer lines instead of one-per-line
 fn_params_layout = "Compressed"
@@ -48,8 +53,19 @@ fn_params_layout = "Compressed"
 # Set function call width to allow longer lines for function parameters
 fn_call_width = 120
 
+# Width threshold for arrays and other expressions
+array_width = 120
+attr_fn_like_width = 120
+struct_lit_width = 120
+struct_variant_width = 120
+single_line_if_else_max_width = 120
+
 # Allow compressing macro invocations and function calls to use fewer lines
 overflow_delimited_expr = true
+
+# Try to keep macro arguments on same line if possible
+force_multiline_blocks = false
+match_arm_blocks = true
 
 # Report any skipped files (helps detect configuration issues)
 error_on_unformatted = true

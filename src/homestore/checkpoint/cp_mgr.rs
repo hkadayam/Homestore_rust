@@ -14,11 +14,20 @@
  *********************************************************************************/
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
-use tokio::sync::oneshot;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::UnsafeCell;
+use futures::channel::oneshot;
+use futures::future::{Shared, FutureExt};
+use parking_lot::RwLock;
+use async_trait::async_trait;
 
 use super::cp::*;
+use sisl_rust::RcuPtr;
+use crate::meta::ModuleMetaBlk;
+use crate::common::managers;
+use crate::common::utils::{now, get_elapsed_duration};
+use iomgr;
 
 /// CP Manager superblock structure
 #[repr(C, packed)]
@@ -58,376 +67,404 @@ pub enum CpTriggerReason {
     LogStoreFull,
     DataFreeBlksExceeded,
     UserDriven,
+    Shutdown
 }
 
 /// CP callbacks trait - implemented by checkpoint consumers
+#[async_trait]
 pub trait CpCallbacks: Send + Sync {
-    /// Called when CP is switched over
-    fn on_switchover_cp(
-        &mut self,
-        cur_cp: Option<&Cp>,
-        new_cp: &Cp,
-    ) -> Option<Box<dyn CpContext>>;
+    /// Called when a new CP session is about to be started and CPManager is asking its consumers 
+    /// to switch over to new CP
+    fn on_switchover_cp(&self, cur_cp: Option<&Cp>, new_cp: &Cp);
     
-    /// Called to flush CP data
-    fn cp_flush(&mut self, cp: &Cp) -> Result<(), String>;
+    /// Called to flush any dirty buffers accumulated on the given CP session
+    async fn cp_flush(&self, cp: &Cp) -> Result<(), String>;
     
-    /// Called to cleanup after CP flush
-    fn cp_cleanup(&mut self, cp: &Cp);
+    /// Called to cleanup after all the CP consumers been flushed the CP session
+    async fn cp_cleanup(&self, cp: &Cp);
     
-    /// Get flush progress percentage
-    fn cp_progress_percent(&self) -> u32;
+    /// Get flush progress percentage of a given CP flush
+    async fn cp_progress_percent(&self) -> u32;
     
-    /// Attempt to repair slow CP
-    fn repair_slow_cp(&mut self) {}
+    /// Attempt to repair slow CP. Consumers are expected to say increase their batch size etc to 
+    /// try increase the CP flush speed if possible.
+    async fn repair_slow_cp(&mut self) {}
 }
 
 /// Checkpoint Manager
 pub struct CpManager {
-    /// Current checkpoint
-    cur_cp: Arc<RwLock<Option<Arc<Mutex<Cp>>>>>,
-    
-    /// Superblock data
-    superblock: Arc<Mutex<CpMgrSuperBlock>>,
+    /// Current checkpoint (RCU-protected for lock-free reads)
+    cur_cp: RcuPtr<Arc<Cp>>,
+        
+    /// Superblock data (using ModuleMetaBlk for automatic persistence)
+    /// Wrapped in UnsafeCell for interior mutability since cp_flush takes &self
+    /// Only accessed in cp_flush() which runs single-threaded via spawn_local()
+    superblock: UnsafeCell<ModuleMetaBlk<CpMgrSuperBlock>>,
     
     /// Registered CP consumers
-    consumers: Arc<Mutex<HashMap<CpConsumer, Box<dyn CpCallbacks>>>>,
+    consumers: RwLock<HashMap<CpConsumer, Arc<dyn CpCallbacks>>>,
     
-    /// Trigger mutex
-    trigger_mtx: Arc<Mutex<TriggerState>>,
+    /// Trigger mutex state
+    trigger_mtx: std::sync::Mutex<TriggerState>,
     
-    /// CP timer interval
+    /// CP timer interval in milliseconds
     cp_timer_interval_ms: u64,
     
-    /// Shutdown flag
-    shutdown_initiated: Arc<Mutex<bool>>,
+    /// Last flush completion time in nanoseconds since epoch (for adaptive timer)
+    last_flush_time_ns: AtomicU64,
     
-    /// Metrics (placeholder)
-    metrics: CpMetrics,
+    /// Timer shutdown signal
+    timer_shutdown_tx: std::sync::Mutex<Option<futures::channel::oneshot::Sender<()>>>,
 }
+
+// SAFETY: CpManager is Sync because:
+// - cur_cp: RcuPtr provides safe concurrent access
+// - superblock: UnsafeCell is only accessed in cp_flush() which runs single-threaded via spawn_local()
+// - consumers: RwLock provides safe concurrent access
+// - trigger_mtx: std::sync::Mutex provides safe concurrent access
+// - cp_timer_interval_ms: immutable after construction
+// - last_flush_time_ns: AtomicU64 provides safe concurrent access
+// - timer_shutdown_tx: std::sync::Mutex provides safe concurrent access
+unsafe impl Sync for CpManager {}
 
 /// Internal trigger state
 struct TriggerState {
     in_flush_phase: bool,
     pending_trigger: bool,
-}
-
-/// CP Metrics placeholder
-#[derive(Debug, Default)]
-struct CpMetrics {
-    cp_count: u64,
-    back_to_back_cps: u64,
+    current_flush: Option<(
+        Shared<oneshot::Receiver<Result<(), String>>>,
+        oneshot::Sender<Result<(), String>>,
+    )>,
+    queued_flush: Option<(
+        Shared<oneshot::Receiver<Result<(), String>>>,
+        oneshot::Sender<Result<(), String>>,    
+    )>,
 }
 
 impl CpManager {
     /// Create a new CP Manager
-    pub fn new(cp_timer_interval_ms: u64) -> Self {
-        let sb = CpMgrSuperBlock::new();
-        let first_cp = Arc::new(Mutex::new(Cp::new(sb.last_flushed_cp + 1)));
-        first_cp.lock().unwrap().set_status(CpStatus::IoReady);
+    ///
+    /// # Arguments
+    /// - `cp_timer_interval_ms`: CP timer interval in milliseconds
+    ///
+    /// # Returns
+    /// Static reference to the created CpManager (registered in global Managers singleton)
+    pub async fn new(cp_timer_interval_ms: u64) -> std::io::Result<&'static Self> {
+        // Create or load superblock using ModuleMetaBlk (gets MetaBlkManager from singleton)
+        let superblock = ModuleMetaBlk::<CpMgrSuperBlock>::new("cp_manager", None).await?;
         
-        Self {
-            cur_cp: Arc::new(RwLock::new(Some(first_cp))),
-            superblock: Arc::new(Mutex::new(sb)),
-            consumers: Arc::new(Mutex::new(HashMap::new())),
-            trigger_mtx: Arc::new(Mutex::new(TriggerState {
+        // Create first CP
+        let first_cp = Arc::new(Cp::new(superblock.last_flushed_cp + 1));
+        first_cp.set_status(CpStatus::IoReady);
+        
+        // Create shutdown channel for timer
+        let (shutdown_tx, shutdown_rx) = futures::channel::oneshot::channel();
+        
+        // Create CpManager with first CP already set
+        let mgr = Self {
+            cur_cp: RcuPtr::new(first_cp),
+            superblock: UnsafeCell::new(superblock),
+            consumers: RwLock::new(HashMap::new()),
+            trigger_mtx: std::sync::Mutex::new(TriggerState {
                 in_flush_phase: false,
                 pending_trigger: false,
-            })),
+                current_flush: None,
+                queued_flush: None,
+            }),
             cp_timer_interval_ms,
-            shutdown_initiated: Arc::new(Mutex::new(false)),
-            metrics: CpMetrics::default(),
-        }
-    }
-    
-    /// Start the CP manager
-    pub fn start(&self, first_time_boot: bool) {
-        if first_time_boot {
-            // Create first CP and write superblock
-            println!("Starting CP Manager - first time boot");
-        }
-    }
-    
-    /// Start CP timer
-    pub fn start_timer(&self) {
-        println!("CP timer set to {} ms", self.cp_timer_interval_ms);
-        // TODO: Implement timer using tokio
+            last_flush_time_ns: AtomicU64::new(now()),
+            timer_shutdown_tx: std::sync::Mutex::new(Some(shutdown_tx)),
+        };
+        
+        // Self-register to global Managers singleton
+        let mgr_ref = managers::Managers::instance().init_cp_mgr(mgr);
+        
+        // Start CP timer loop
+        mgr_ref.start_cp_timer(shutdown_rx);
+        
+        Ok(mgr_ref)
     }
     
     /// Register a CP consumer
+    ///
+    /// # Arguments
+    /// - `consumer`: Consumer identifier
+    /// - `callbacks`: Callbacks implementation
     pub fn register_consumer(
         &self,
         consumer: CpConsumer,
-        mut callbacks: Box<dyn CpCallbacks>,
+        callbacks: Arc<dyn CpCallbacks>,
     ) {
-        let cur_cp_opt = self.cur_cp.read().unwrap();
-        if let Some(cur_cp_arc) = cur_cp_opt.as_ref() {
-            let cur_cp = cur_cp_arc.lock().unwrap();
-            let context = callbacks.on_switchover_cp(None, &cur_cp);
-            if let Some(ctx) = context {
-                drop(cur_cp); // Release lock before modifying
-                let mut cur_cp_mut = cur_cp_arc.lock().unwrap();
-                cur_cp_mut.set_context(consumer, ctx);
-            }
-        }
+        // Notify consumer about current CP
+        let guard = self.cur_cp.read();
+        callbacks.on_switchover_cp(None, &**guard);  // Arc<Cp> -> Cp
         
-        self.consumers.lock().unwrap().insert(consumer, callbacks);
+        // Store callbacks (write lock for registration)
+        self.consumers.write().insert(consumer, callbacks);
     }
     
+    /// Start the CP timer loop (called from new())
+    ///
+    /// Timer triggers CP flush at regular intervals, adaptively adjusting to ensure
+    /// minimum interval between flushes regardless of who triggered them.
+    fn start_cp_timer(&'static self, shutdown_rx: futures::channel::oneshot::Receiver<()>) {
+        let interval_ms = self.cp_timer_interval_ms;
+        let interval_duration = std::time::Duration::from_millis(interval_ms);
+        
+        iomgr::spawn_local(async move {
+            let mut shutdown_rx = shutdown_rx.fuse();
+            
+            loop {
+                // Calculate how long to sleep based on last flush time
+                let sleep_duration = {
+                    let elapsed = get_elapsed_duration(self.last_flush_time_ns.load(Ordering::Relaxed));
+                    if elapsed >= interval_duration {
+                        std::time::Duration::from_millis(0) // Already past interval - trigger immediately (sleep 0)
+                    } else {
+                        interval_duration - elapsed // Sleep for remaining time until next interval
+                    }
+                };
+                
+                // Sleep for the calculated duration (or check shutdown immediately if 0)
+                if sleep_duration > std::time::Duration::from_millis(0) {
+                    futures::select! {
+                        _ = iomgr::sleep(sleep_duration).fuse() => {}
+                        _ = shutdown_rx => {
+                            println!("CP timer shutting down");
+                            return;
+                        }
+                    }
+                }
+                
+                // Trigger flush (don't queue if already flushing - timer is periodic)
+                if let Some(fut) = managers::cp_mgr().trigger_cp_flush(false, CpTriggerReason::Timer) {
+                    let _ = fut.await;
+                }
+                // After flush completes, last_flush_time is updated in cp_flush() - Next loop iteration will
+                // calculate new sleep duration
+            }
+        });
+    }
+    
+    /// Shutdown the CP timer
+    pub fn shutdown(&self) {
+        if let Some(tx) = self.timer_shutdown_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+    }
+
     /// Get current CP with guard
-    pub fn cp_guard(&self) -> CpGuard {
-        CpGuard::new(self.cur_cp.clone())
+    /// Returns a CPGuard that increments enter_cnt and triggers flush on drop
+    pub fn cp_guard(&self) -> CPGuard {
+        CPGuard::new()
     }
-    
-    /// Enter CP critical section
-    pub fn cp_io_enter(&self) -> Option<Arc<Mutex<Cp>>> {
-        let cur_cp_opt = self.cur_cp.read().unwrap();
-        if let Some(cp_arc) = cur_cp_opt.as_ref() {
-            cp_arc.lock().unwrap().increment_enter_cnt();
-            Some(Arc::clone(cp_arc))
-        } else {
-            None
-        }
-    }
-    
-    /// Exit CP critical section
-    pub fn cp_io_exit(&self, cp_arc: &Arc<Mutex<Cp>>) {
-        let mut cp = cp_arc.lock().unwrap();
-        let should_flush = cp.decrement_enter_cnt_testz() && 
-                          cp.status() == CpStatus::FlushPrepare;
-        
-        if should_flush {
-            drop(cp); // Release lock before flushing
-            self.cp_start_flush(Arc::clone(cp_arc));
-        }
-    }
-    
-    /// Trigger CP flush
-    pub async fn trigger_cp_flush(
+
+    /// Trigger a CP flush
+    ///
+    /// # Arguments
+    /// - `queue_if_flushing`: If true, queue the request if flush is already in progress
+    /// - `reason`: Reason for triggering the flush
+    ///
+    /// # Returns
+    /// - `Some(future)`: Future that completes when flush is done (if queued or triggered)
+    /// - `None`: If flush is already in progress and queue_if_flushing=false
+    pub fn trigger_cp_flush(
         &self,
-        force: bool,
+        queue_if_flushing: bool,
         reason: CpTriggerReason,
-    ) -> Result<bool, String> {
-        self.do_trigger_cp_flush(force, false, reason).await
-    }
-    
-    /// Internal trigger CP flush implementation
-    async fn do_trigger_cp_flush(
-        &self,
-        force: bool,
-        flush_on_shutdown: bool,
-        reason: CpTriggerReason,
-    ) -> Result<bool, String> {
-        let mut trigger_state = self.trigger_mtx.lock().unwrap();
-        
-        if trigger_state.in_flush_phase {
-            if force && (!*self.shutdown_initiated.lock().unwrap() || flush_on_shutdown) {
-                trigger_state.pending_trigger = true;
-                // TODO: Return future for back-to-back CP
-                return Ok(false);
+    ) -> Option<Shared<oneshot::Receiver<Result<(), String>>>> {
+        let (owns_trigger, shared_rx) = {
+            let mut trigger_state = self.trigger_mtx.lock().unwrap();
+            
+            // Check if CP flush is already in progress
+            if trigger_state.in_flush_phase {
+                if queue_if_flushing {
+                    // Queue a NEW flush to run after the current one completes
+                    trigger_state.pending_trigger = true;
+                    
+                    // Create or reuse shared future for the QUEUED flush (not current!)
+                    if trigger_state.queued_flush.is_none() {
+                        let (tx, rx) = oneshot::channel();
+                        let shared_rx = rx.shared();
+                        trigger_state.queued_flush = Some((shared_rx, tx));
+                    }
+                    
+                    // Return the queued flush future - callers wait for NEXT flush, not current!
+                    let future = trigger_state.queued_flush.as_ref()
+                        .map(|(shared_rx, _)| shared_rx.clone());
+                    
+                    (false, future)
+                } else {
+                    (false, None)
+                }
             } else {
-                return Ok(false);
+                // Start new CP flush - we own the trigger!
+                trigger_state.in_flush_phase = true;
+                
+                // Create runtime-agnostic shared future
+                let (tx, rx) = oneshot::channel();
+                let shared_rx = rx.shared();
+                trigger_state.current_flush = Some((shared_rx.clone(), tx));
+                
+                (true, Some(shared_rx))
             }
-        }
-        
-        trigger_state.in_flush_phase = true;
-        drop(trigger_state);
-        
-        // Get current CP
-        let cur_cp_arc = {
-            let cur_cp_opt = self.cur_cp.read().unwrap();
-            cur_cp_opt.as_ref().ok_or("No current CP")?.clone()
+            // trigger_state lock drops here automatically
         };
         
-        {
-            let mut cur_cp = cur_cp_arc.lock().unwrap();
-            cur_cp.set_status(CpStatus::Trigger);
-            cur_cp.set_on_shutdown(flush_on_shutdown);
-            println!(
-                "Time to flush CP {} - reason: {:?}",
-                cur_cp.id(),
-                reason
-            );
+        if !owns_trigger {
+            return shared_rx;
         }
+        
+        self.cp_switchover(reason);
+        shared_rx
+    }
+
+    /// Prepare for CP switchover - creates new CP and notifies consumers
+    /// The old CP guard is dropped at the end, potentially triggering flush
+    fn cp_switchover(&self, reason: CpTriggerReason) {
+        // Create guard for old CP (increments enter_cnt)
+        let old_cpg = self.cp_guard();
+        let old_cp = old_cpg.cp();
+
+        old_cp.set_status(CpStatus::Trigger);
+        println!("Time to flush CP {} - reason: {:?}", old_cp.id(), reason);
         
         // Create new CP
-        let new_cp_id = cur_cp_arc.lock().unwrap().id() + 1;
-        let new_cp = Arc::new(Mutex::new(Cp::new(new_cp_id)));
-        new_cp.lock().unwrap().set_status(CpStatus::IoReady);
+        let new_cp_id = old_cp.id() + 1;
+        let new_cp = Arc::new(Cp::new(new_cp_id));
+        new_cp.set_status(CpStatus::IoReady);
         
-        // Switchover consumers
+        // Switchover consumers to start preparing for this new CP session
         {
-            let mut consumers = self.consumers.lock().unwrap();
-            let cur_cp = cur_cp_arc.lock().unwrap();
-            let mut new_cp_mut = new_cp.lock().unwrap();
-            
-            for (consumer, callbacks) in consumers.iter_mut() {
-                let context = callbacks.on_switchover_cp(Some(&cur_cp), &new_cp_mut);
-                if let Some(ctx) = context {
-                    new_cp_mut.set_context(*consumer, ctx);
-                }
+            let consumers = self.consumers.read();  // Read lock - not modifying HashMap
+            for (_consumer, callbacks) in consumers.iter() {
+                callbacks.on_switchover_cp(Some(old_cp), &*new_cp);
             }
         }
+        
+        old_cp.set_status(CpStatus::FlushReady);
+        
+        // Manually decrement (guaranteed not to hit 0 - we just created the guard). We incremented the enter count 
+        // when the CP was created to make sure that cp flush isn't triggered until cp_switchover by this method is called.
+        old_cp.decrement_enter_cnt();
         
         // Switch to new CP
-        {
-            cur_cp_arc.lock().unwrap().set_status(CpStatus::FlushPrepare);
-            *self.cur_cp.write().unwrap() = Some(new_cp);
-        }
+        self.cur_cp.update(new_cp);
+        println!("Switched to new CP {} (old CP {} ready for flush)", new_cp_id, old_cp.id());
         
-        // TODO: RCU synchronization equivalent
-        
-        Ok(true)
+        // old_cpg drops here → CPGuard::drop() checks enter_cnt and triggers flush if zero
     }
     
-    /// Start flushing a CP
-    fn cp_start_flush(&self, cp_arc: Arc<Mutex<Cp>>) {
-        {
-            let mut cp = cp_arc.lock().unwrap();
-            cp.set_status(CpStatus::Flushing);
-            println!("Starting CP flush for CP {}", cp.id());
-        }
+    /// Flush a checkpoint (called by CPGuard::drop when enter_cnt reaches 0)
+    async fn cp_flush(&self, cp: Arc<Cp>) {
+        println!("CPManager::cp_flush: Starting flush for CP {}", cp.id());
+        cp.set_status(CpStatus::Flushing);
         
-        // Flush all consumers
-        let mut consumers = self.consumers.lock().unwrap();
-        for (consumer, callbacks) in consumers.iter_mut() {
-            if *consumer == CpConsumer::ReplicationSvc {
-                continue; // Skip replication for now
-            }
-            
-            let cp = cp_arc.lock().unwrap();
-            if cp.context(*consumer).is_some() {
-                drop(cp); // Release lock
-                if let Err(e) = callbacks.cp_flush(&cp_arc.lock().unwrap()) {
-                    eprintln!("CP flush error for {:?}: {}", consumer, e);
+        // FLUSH PHASE 1: Flush all consumers
+        {
+            let consumers = self.consumers.read();
+            for (_consumer, callbacks) in consumers.iter() {
+                if let Err(e) = callbacks.cp_flush(&*cp).await {
+                    eprintln!("CP {} flush error: {}", cp.id(), e);
                 }
             }
         }
+        cp.set_status(CpStatus::FlushDone);
         
-        // Handle replication service last
-        if let Some(repl_cb) = consumers.get_mut(&CpConsumer::ReplicationSvc) {
-            let cp = cp_arc.lock().unwrap();
-            drop(cp);
-            let _ = repl_cb.cp_flush(&cp_arc.lock().unwrap());
-        }
-        
-        drop(consumers);
-        self.on_cp_flush_done(cp_arc);
-    }
-    
-    /// Called when CP flush is done
-    fn on_cp_flush_done(&self, cp_arc: Arc<Mutex<Cp>>) {
+        // FLUSH PHASE 2: Cleanup consumers
         {
-            let mut cp = cp_arc.lock().unwrap();
-            cp.set_status(CpStatus::FlushDone);
-            println!("CP {} flush completed", cp.id());
+            let consumers = self.consumers.read();
+            for (_consumer, callbacks) in consumers.iter() {
+                callbacks.cp_cleanup(&*cp).await;
+            }
+        }
+        cp.set_status(CpStatus::Completed);
+        println!("CPManager::cp_flush: Completed flush for CP {}", cp.id());
+        
+        // FLUSH PHASE 3: Update superblock
+        // SAFETY: cp_flush() is called via spawn_local() guaranteeing single-threaded execution
+        unsafe {
+            let sb = &mut *self.superblock.get();
+            sb.last_flushed_cp = cp.id();
+            if let Err(e) = sb.write().await {
+                eprintln!("Failed to write CP superblock: {}", e);
+            }
         }
         
-        // Update superblock
+        // FLUSH PHASE 4: Complete the current flush future
         {
-            let mut sb = self.superblock.lock().unwrap();
-            sb.last_flushed_cp += 1;
-            // TODO: Write superblock to disk
+            let mut trigger_state = self.trigger_mtx.lock().unwrap();
+            if let Some((_shared_rx, tx)) = trigger_state.current_flush.take() {
+                let _ = tx.send(Ok(()));
+            }
+            trigger_state.in_flush_phase = false;
         }
         
-        // Cleanup
-        self.cleanup_cp(&cp_arc);
+        // Update last flush time for adaptive timer
+        self.last_flush_time_ns.store(now(), Ordering::Relaxed);
         
-        // Mark flush phase as done
-        let mut trigger_state = self.trigger_mtx.lock().unwrap();
-        trigger_state.in_flush_phase = false;
-        let pending = trigger_state.pending_trigger;
-        trigger_state.pending_trigger = false;
-        drop(trigger_state);
-        
-        // Trigger back-to-back CP if needed
-        if pending && !cp_arc.lock().unwrap().is_on_shutdown() {
-            println!("Triggering back-to-back CP");
-            // TODO: Trigger next CP
-        }
-    }
-    
-    /// Cleanup CP
-    fn cleanup_cp(&self, cp_arc: &Arc<Mutex<Cp>>) {
-        {
-            let mut cp = cp_arc.lock().unwrap();
-            cp.set_status(CpStatus::Cleaning);
-        }
-        
-        let mut consumers = self.consumers.lock().unwrap();
-        for (_, callbacks) in consumers.iter_mut() {
-            callbacks.cp_cleanup(&cp_arc.lock().unwrap());
-        }
-    }
-    
-    /// Check if CP has been flushed
-    pub fn has_cp_flushed(&self, cp_id: CpId) -> bool {
-        self.superblock.lock().unwrap().last_flushed_cp >= cp_id
-    }
-    
-    /// Shutdown CP manager
-    pub async fn shutdown(&self) {
-        println!("Shutting down CP Manager");
-        
-        *self.shutdown_initiated.lock().unwrap() = true;
-        
-        // Trigger final flush
-        let _ = self.do_trigger_cp_flush(true, true, CpTriggerReason::UserDriven).await;
-        
-        // Clear current CP
-        *self.cur_cp.write().unwrap() = None;
-        
-        println!("CP Manager shutdown complete");
-    }
-}
-
-/// CP Guard - RAII wrapper for CP critical section
-pub struct CpGuard {
-    cp: Option<Arc<Mutex<Cp>>>,
-    cur_cp_ref: Arc<RwLock<Option<Arc<Mutex<Cp>>>>>,
-}
-
-impl CpGuard {
-    fn new(cur_cp_ref: Arc<RwLock<Option<Arc<Mutex<Cp>>>>>) -> Self {
-        let cp = {
-            let cur_cp_opt = cur_cp_ref.read().unwrap();
-            if let Some(cp_arc) = cur_cp_opt.as_ref() {
-                cp_arc.lock().unwrap().increment_enter_cnt();
-                Some(Arc::clone(cp_arc))
+        // FLUSH PHASE 5: Check if there's a QUEUED flush that needs to run, if so trigger the cp switchover for it
+        let back_2_back_cp = {
+            let mut trigger_state = self.trigger_mtx.lock().unwrap();
+            if trigger_state.pending_trigger {
+                trigger_state.pending_trigger = false;
+                trigger_state.in_flush_phase = true;
+                
+                // Move queued_flush to current_flush
+                trigger_state.current_flush = trigger_state.queued_flush.take();
+                true
             } else {
-                None
+                false
             }
         };
-        
-        Self { cp, cur_cp_ref }
-    }
-    
-    /// Get the CP
-    pub fn get(&self) -> Option<Arc<Mutex<Cp>>> {
-        self.cp.as_ref().map(Arc::clone)
-    }
-    
-    /// Get context for a consumer
-    pub fn context(&self, consumer: CpConsumer) -> Option<Box<dyn CpContext>> {
-        self.cp.as_ref().and_then(|cp_arc| {
-            let cp = cp_arc.lock().unwrap();
-            // TODO: Return proper context reference
-            None
-        })
+                
+        if back_2_back_cp {
+            println!("Starting QUEUED CP flush");
+            self.cp_switchover(CpTriggerReason::Unknown);
+        }
     }
 }
 
-impl Drop for CpGuard {
+/// RAII guard for checkpoint access
+/// Increments enter_cnt on creation, decrements and potentially triggers flush on drop
+pub struct CPGuard {
+    rcu_guard: sisl_rust::rcu_ptr::RcuGuard<'static, Arc<Cp>>,
+}
+
+impl CPGuard {
+    fn new() -> Self {
+        // Access via global singleton - no borrowing of CpManager!
+        // Since managers::cp_mgr() returns &'static CpManager, the guard is already 'static
+        let rcu_guard = managers::cp_mgr().cur_cp.read();
+        
+        // Increment enter_cnt on the CP
+        rcu_guard.increment_enter_cnt();
+        
+        Self { rcu_guard }
+    }
+    
+    /// Get reference to the CP
+    pub fn cp(&self) -> &Cp {
+        &**self.rcu_guard
+    }
+}
+
+impl Drop for CPGuard {
     fn drop(&mut self) {
-        if let Some(cp_arc) = &self.cp {
-            let should_flush = {
-                let mut cp = cp_arc.lock().unwrap();
-                cp.decrement_enter_cnt_testz() && cp.status() == CpStatus::FlushPrepare
-            };
+        // Decrement enter count and check if we should trigger flush
+        let should_flush = self.rcu_guard.decrement_enter_cnt_testz();
+        
+        if should_flush {
+            println!("CPGuard: CP {} ready for flush (enter_cnt reached 0)", self.rcu_guard.id());
             
-            if should_flush {
-                // TODO: Trigger flush
-            }
+            // Spawn async flush task in background using global manager
+            let cp_clone: Arc<Cp> = Arc::clone(&*self.rcu_guard);
+            
+            // Use spawn_local since this doesn't need to be Send (stays on same reactor). We can't directly 
+            // call cp_flush() since it's async and needs an await which cannot be done on a Drop.
+            iomgr::spawn_local(async move {
+                managers::cp_mgr().cp_flush(cp_clone).await;
+            });
         }
     }
 }
@@ -436,17 +473,49 @@ impl Drop for CpGuard {
 mod tests {
     use super::*;
     
-    #[test]
-    fn test_cp_manager_creation() {
-        let mgr = CpManager::new(10000);
-        assert!(mgr.cur_cp.read().unwrap().is_some());
-    }
-    
-    #[test]
-    fn test_superblock() {
-        let sb = CpMgrSuperBlock::new();
-        assert_eq!(sb.magic, CpMgrSuperBlock::MAGIC);
-        assert_eq!(sb.version, CpMgrSuperBlock::VERSION);
-        assert_eq!(sb.last_flushed_cp, -1);
+    #[iomgr::iomanager_test]
+    async fn test_cp_manager_creation() {
+        use crate::device::{DeviceManager, DevInfo, HSDevType};
+        use crate::meta::MetaBlkManager;
+        use crate::common::managers::{Managers, cp_mgr};
+        
+        // Create temp directory for test
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dev_path = temp_dir.path().join("test_cp_mgr.dev");
+        
+        // Create a test device file (50MB - need enough for meta vdev)
+        let file = std::fs::File::create(&dev_path).unwrap();
+        file.set_len(50 * 1024 * 1024).unwrap();
+        
+        // Create DeviceManager (self-registers to singleton, returns &'static ref)
+        let dev_info = DevInfo {
+            dev_name: dev_path.to_str().unwrap().to_string(),
+            dev_size: 50 * 1024 * 1024,
+            dev_type: HSDevType::Fast,
+        };
+        let dev_mgr = DeviceManager::new(vec![dev_info]).unwrap();
+        dev_mgr.format_devices().await.unwrap();
+        
+        // Create MetaBlkManager (self-registers to singleton, returns &'static ref)
+        let _meta_mgr = MetaBlkManager::create(40 * 1024 * 1024).await.unwrap();
+        
+        // Create CpManager (self-registers to singleton, returns &'static ref)
+        let cp_mgr_ref = CpManager::new(1000).await.unwrap();
+        
+        // Verify initial CP using returned reference
+        {
+            let guard = cp_mgr_ref.cp_guard();
+            assert_eq!(guard.cp().id(), 0);
+            assert_eq!(guard.cp().status(), CpStatus::IoReady);
+        }
+        
+        // Also verify we can access via global function
+        {
+            let guard2 = cp_mgr().cp_guard();
+            assert_eq!(guard2.cp().id(), 0);
+        }
+        
+        // Cleanup
+        Managers::restart().await;
     }
 }

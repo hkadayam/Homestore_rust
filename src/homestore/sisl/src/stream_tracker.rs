@@ -19,7 +19,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use iomanager::AsyncRwLock;
+use iomgr::AsyncRwLock;
 use serde_json::{json, Value as JsonValue};
 
 use crate::bitset::{AtomicBitset, NPOS};

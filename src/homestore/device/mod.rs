@@ -15,14 +15,17 @@
 
 pub mod device_metadata;
 pub mod chunk;
-pub mod drive_interface;
+pub mod chunk_selector;
 pub mod physical_dev;
 pub mod virtual_dev;
 pub mod device_manager;
 
+#[cfg(test)]
+mod tests;
+
 pub use device_metadata::*;
 pub use chunk::*;
-pub use drive_interface::*;
+pub use chunk_selector::*;
 pub use physical_dev::*;
 pub use virtual_dev::*;
 pub use device_manager::*;

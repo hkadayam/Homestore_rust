@@ -29,7 +29,7 @@
 //! use sisl_rust::collector_vec::CollectorVec;
 //!
 //! // IOManager must be initialized first
-//! // iomanager::init_iomanager(num_cpus).unwrap();
+//! // iomgr::init_iomgr(num_cpus).unwrap();
 //!
 //! let collector = CollectorVec::<u64>::new();
 //! collector.push(42);
@@ -40,6 +40,7 @@
 //! ```
 
 use std::{cell::UnsafeCell, sync::Arc};
+use iomgr::iomgr;
 
 /// Inner data structure holding the per-reactor Vecs.
 struct CollectorVecInner<T>
@@ -101,7 +102,7 @@ where
     ///
     /// Panics if IOManager is not initialized.
     pub fn new() -> Self {
-        let num_reactors = iomanager::iomanager().num_reactors();
+        let num_reactors = iomgr().num_reactors();
         let mut reactor_vecs = Vec::with_capacity(num_reactors);
         for _ in 0..num_reactors {
             reactor_vecs.push(UnsafeCell::new(Vec::new()));
@@ -115,7 +116,7 @@ where
     ///
     /// * `capacity` - The initial capacity for each reactor's Vec
     pub fn with_capacity(capacity: usize) -> Self {
-        let num_reactors = iomanager::iomanager().num_reactors();
+        let num_reactors = iomgr().num_reactors();
         let mut reactor_vecs = Vec::with_capacity(num_reactors);
         for _ in 0..num_reactors {
             reactor_vecs.push(UnsafeCell::new(Vec::with_capacity(capacity)));
@@ -132,7 +133,7 @@ where
     /// and reactor_id is stable.
     #[inline]
     fn current_vec(&self) -> &mut Vec<T> {
-        let rid = iomanager::iomanager().current_reactor_id();
+        let rid = iomgr().current_reactor_id();
         unsafe { &mut *self.inner.reactor_vecs[rid].get() }
     }
 
@@ -166,7 +167,7 @@ where
 
     /// Collect all reactor Vecs and return a concatenated global Vec.
     ///
-    /// This method uses IOManager's `spawn_on_all_sequential` to execute
+    /// This method uses IOManager's `run_on_all_sequential` to execute
     /// collection on each reactor sequentially, extracting and resetting
     /// the reactor's Vec. The results are then concatenated into a single
     /// Vec.
@@ -188,8 +189,8 @@ where
     /// ```
     pub async fn collect(&self) -> Vec<T> {
         let inner = self.inner.clone();
-        let local_vecs = iomanager::iomanager()
-            .spawn_on_all_sequential(move |rid| {
+        let local_vecs = iomgr()
+            .spawn_waitable_all(move |rid| {
                 let inner = inner.clone();
                 async move {
                     // Extract and reset the reactor's local vec

@@ -41,7 +41,7 @@
 //! }
 //!
 //! // IOManager must be initialized first
-//! // iomanager::init_iomanager(num_cpus).unwrap();
+//! // iomgr::init_iomgr(num_cpus).unwrap();
 //!
 //! let collector = CollectorHashMap::<String, Counter>::new();
 //! collector.insert("key".to_string(), Counter(10));
@@ -51,6 +51,7 @@
 //! ```
 
 use std::{cell::UnsafeCell, collections::HashMap, hash::Hash, sync::Arc};
+use iomgr::iomgr;
 
 /// Trait for values that can be merged during collection.
 /// Implement this for any type you want to aggregate across reactors.
@@ -135,7 +136,7 @@ where
     ///
     /// Panics if IOManager is not initialized.
     pub fn new() -> Self {
-        let num_reactors = iomanager::iomanager().num_reactors();
+        let num_reactors = iomgr().num_reactors();
         let mut reactor_maps = Vec::with_capacity(num_reactors);
         for _ in 0..num_reactors {
             reactor_maps.push(UnsafeCell::new(HashMap::new()));
@@ -152,7 +153,7 @@ where
     /// and reactor_id is stable.
     #[inline]
     fn current_map(&self) -> &mut HashMap<K, V> {
-        let rid = iomanager::iomanager().current_reactor_id();
+        let rid = iomgr().current_reactor_id();
         unsafe { &mut *self.inner.reactor_maps[rid].get() }
     }
 
@@ -192,7 +193,7 @@ where
     /// Collect all reactor HashMaps, merge values, and return a global
     /// snapshot.
     ///
-    /// This method uses IOManager's `spawn_on_all_sequential` to execute
+    /// This method uses IOManager's `run_on_all_sequential` to execute
     /// collection on each reactor sequentially, extracting and resetting
     /// the reactor's HashMap. The results are then merged using
     /// `V::merge()`. The result is a single `HashMap<K, V>` representing
@@ -209,7 +210,7 @@ where
     /// # #[derive(Clone)] struct Counter(u64);
     /// # impl Mergeable for Counter { fn merge(&mut self, other: Self) { self.0 += other.0; } }
     /// # async fn example() {
-    /// let collector = CollectorHashMap::<String, Counter>::new(iomanager().num_reactors);
+    /// let collector = CollectorHashMap::<String, Counter>::new(iomgr().num_reactors);
     /// // ... insert from various reactors ...
     /// let global_map = collector.collect().await;
     /// for (key, val) in global_map {
@@ -219,8 +220,8 @@ where
     /// ```
     pub async fn collect(&self) -> HashMap<K, V> {
         let inner = self.inner.clone();
-        let local_maps = iomanager::iomanager()
-            .spawn_on_all_sequential(move |rid| {
+        let local_maps = iomgr()
+            .spawn_waitable_all(move |rid| {
                 let inner = inner.clone();
                 async move {
                     // Extract and reset the reactor's local map

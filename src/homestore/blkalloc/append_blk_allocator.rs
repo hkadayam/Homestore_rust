@@ -17,13 +17,17 @@
  ***************************************************************
  * ***** */
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::{
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    time::SystemTime,
+};
 
 use async_trait::async_trait;
+use iomgr::iomgr;
 
 use super::blk_allocator::{BlkAllocConfig, BlkAllocator};
 use crate::common::{
-    max_blks_per_blkid, AllocatorId, BlkAllocHints, BlkAllocStatus, BlkCount, BlkId, BlkNum, ChunkNum,
+    max_blks_per_blkid, AllocatorId, BlkAllocHints, BlkAllocStatus, BlkCount, BlkId, BlkIds, BlkNum, ChunkNum,
 };
 
 const APPEND_BLKALLOC_SB_MAGIC: u64 = 0xd0d0d02b;
@@ -80,7 +84,7 @@ pub struct AppendBlkAllocator {
 
 impl AppendBlkAllocator {
     /// Create a new AppendBlkAllocator
-    pub fn new(cfg: &BlkAllocConfig, need_format: bool, id: AllocatorId) -> Self {
+    pub async fn new(cfg: &BlkAllocConfig, need_format: bool, id: AllocatorId) -> Self {
         let mut allocator = Self {
             name: format!("AppendBlkAlloc_chunk_{}", id),
             blk_size: cfg.blk_size,
@@ -114,7 +118,15 @@ impl AppendBlkAllocator {
 
 #[async_trait]
 impl BlkAllocator for AppendBlkAllocator {
-    fn alloc_contiguous(&mut self, bid: &mut BlkId) -> BlkAllocStatus { self.alloc(1, &BlkAllocHints::default(), bid) }
+    async fn alloc_contiguous(&self, nblks: BlkCount, hints: &BlkAllocHints) -> (BlkAllocStatus, Option<BlkId>) {
+        // AppendBlkAllocator always allocates contiguous blocks
+        let (status, bids) = self.alloc(nblks, hints).await;
+        if status == BlkAllocStatus::Success || (status == BlkAllocStatus::Partial && hints.partial_alloc_ok) {
+            (status, bids.first().copied())
+        } else {
+            (status, None)
+        }
+    }
 
     fn alloc(&mut self, nblks: BlkCount, hint: &BlkAllocHints, out_bid: &mut BlkId) -> BlkAllocStatus {
         let mut avail_blks = self.available_blks();
@@ -144,8 +156,32 @@ impl BlkAllocator for AppendBlkAllocator {
         BlkAllocStatus::Success
     }
 
-    fn reserve(&mut self, blkid: &BlkId) -> BlkAllocStatus {
-        debug_assert!(self.is_blk_alloced(blkid, false), "Trying to reserve on disk for unallocated blkid={:?}", blkid);
+    /// Allocate nblks asynchronously on a random reactor
+    async fn async_alloc(&mut self, nblks: BlkCount, hints: &BlkAllocHints) -> (BlkAllocStatus, BlkIds) {
+        let reactor_count = iomgr().num_reactors();
+        // Use current time nanos for pseudo-random reactor selection
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let reactor_id = (nanos as usize) % reactor_count;
+        
+        let self_ptr = self as *mut Self as usize;
+        let hints_copy = hints.clone();
+        
+        iomgr()
+            .spawn_waitable(iomgr::ReactorTarget::Reactor(reactor_id), async move {
+                let allocator = unsafe { &mut *(self_ptr as *mut AppendBlkAllocator) };
+                let mut out_bid = BlkId::default();
+                let status = allocator.alloc(nblks, &hints_copy, &mut out_bid);
+                let mut out_blkids = BlkIds::new();
+                if status == BlkAllocStatus::Success {
+                    out_blkids.push(out_bid);
+                }
+                (status, out_blkids)
+            })
+            .await
+    }
+
+    fn commit(&mut self, blkid: &BlkId) -> BlkAllocStatus {
+        debug_assert!(self.is_blk_alloced(blkid, false), "Trying to commit on disk for unallocated blkid={:?}", blkid);
 
         let new_offset = blkid.blk_num() + blkid.blk_count() as BlkNum;
         let mut cur_offset = self.commit_offset.load(Ordering::SeqCst);

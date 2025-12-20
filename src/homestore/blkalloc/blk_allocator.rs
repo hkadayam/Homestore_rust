@@ -15,9 +15,11 @@
  ************************************************************* */
 
 use async_trait::async_trait;
-use iomanager::IOBuffer;
 
 use crate::common::{BlkAllocHints, BlkAllocStatus, BlkCount, BlkId, BlkIds, BlkNum};
+
+// Re-export segment manager types for convenience
+pub use super::segment_manager::{EmptyPortion, PortionBase, PortionFactory, Segment, SegmentManager};
 
 /// Configuration for block allocator
 #[derive(Debug, Clone)]
@@ -28,13 +30,14 @@ pub struct BlkAllocConfig {
     pub persistent: bool,
     pub unique_name: String,
     pub num_segments: u32,
+    pub fixed_size_segments: bool, // If true, all segments (except possibly last) have equal size
 }
 
 impl BlkAllocConfig {
     pub fn new(blk_size: u32, align_size: u32, size: u64, persistent: bool, name: String, num_segments: u32) -> Self {
         let capacity = (size / blk_size as u64) as BlkNum;
 
-        Self { blk_size, align_size, capacity, persistent, unique_name: name, num_segments: num_segments.max(1) }
+        Self { blk_size, align_size, capacity, persistent, unique_name: name, num_segments: num_segments.max(1), fixed_size_segments: true }
     }
 
     pub fn to_string(&self) -> String {
@@ -45,48 +48,50 @@ impl BlkAllocConfig {
     }
 }
 
-/// State of the block allocator
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlkAllocatorState {
-    Init,
-    Waiting,
-    SweepScheduled,
-    Sweeping,
-    Exiting,
-    Done,
-}
-
-impl std::fmt::Display for BlkAllocatorState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            BlkAllocatorState::Init => write!(f, "INIT"),
-            BlkAllocatorState::Waiting => write!(f, "WAITING"),
-            BlkAllocatorState::SweepScheduled => write!(f, "SWEEP_SCHEDULED"),
-            BlkAllocatorState::Sweeping => write!(f, "SWEEPING"),
-            BlkAllocatorState::Exiting => write!(f, "EXITING"),
-            BlkAllocatorState::Done => write!(f, "DONE"),
-        }
-    }
-}
-
 /// Base trait for block allocators
 #[async_trait]
 pub trait BlkAllocator: Send + Sync {
-    /// Allocate a single contiguous block
-    fn alloc_contiguous(&mut self, bid: &mut BlkId) -> BlkAllocStatus;
+    /// Finalize recovering from persistent storage - called at the end of recovery
+    ///
+    /// This method:
+    /// 1. Finalizes any pending operations (reserves/frees)
+    /// 2. Reloads allocator-specific state (e.g., free queues, caches)
+    /// 3. Moves to Active state
+    ///
+    /// Default implementation does nothing for non-persistent allocators
+    async fn recover(&mut self) {}
 
-    /// Allocate nblks with hints - returns collection of BlkIds
-    fn alloc(&mut self, nblks: BlkCount, hints: &BlkAllocHints, out_blkids: &mut BlkIds) -> BlkAllocStatus;
+    /// Shutdown the allocator gracefully, waiting for all background tasks to complete.
+    ///
+    /// **IMPORTANT**: This MUST be called before dropping the allocator to ensure all
+    /// background tasks (cache fills, async frees, etc.) complete. Background tasks may
+    /// hold raw pointers to the allocator, so dropping without shutdown causes undefined behavior.
+    ///
+    /// Default implementation does nothing for allocators without background tasks.
+    async fn shutdown(&self) {}
 
-    /// Reserve blocks on disk (for persistence)
-    fn reserve(&mut self, bid: &BlkId) -> BlkAllocStatus;
+    /// Allocate nblks immediately on the current reactor - returns collection of BlkIds
+    fn alloc_immediate(&self, nblks: BlkCount, hints: &BlkAllocHints, out_blkids: &mut BlkIds) -> BlkAllocStatus;
 
-    /// Free allocated blocks
-    fn free(&mut self, id: &BlkId);
+    /// Allocate a single contiguous block asynchronously
+    /// This picks a random reactor and runs the allocation there, returning a single BlkId
+    async fn alloc_contiguous(&self, nblks: BlkCount, hints: &BlkAllocHints) -> (BlkAllocStatus, Option<BlkId>);
 
-    /// Internal method to free blocks within a portion (called during finalization)
-    /// Default implementation does nothing - override in derived classes that need special handling
-    fn free_in_portion(&mut self, _bid: &BlkId) {}
+    /// Allocate nblks asynchronously on a random reactor
+    /// This picks a random reactor and runs the allocation there, returning the result
+    async fn alloc(&self, nblks: BlkCount, hints: &BlkAllocHints) -> (BlkAllocStatus, BlkIds);
+
+    /// Schedule commit of blocks on disk (for persistence) - fire-and-forget
+    fn schedule_commit(&self, bid: &BlkId) -> BlkAllocStatus;
+
+    /// Schedule free of allocated blocks (fire-and-forget, does not wait for completion)
+    fn schedule_free(&self, id: &BlkId);
+
+    /// Free a single block asynchronously and wait for completion
+    async fn free(&self, bid: &BlkId);
+
+    /// Free multiple blocks asynchronously across appropriate reactors and wait for completion
+    async fn free_batch(&self, bids: &BlkIds);
 
     /// Get number of available blocks
     fn available_blks(&self) -> BlkNum;
@@ -100,25 +105,6 @@ pub trait BlkAllocator: Send + Sync {
     /// Check if block is allocated
     /// If is_thread_safe is true, runs on the appropriate reactor
     async fn is_blk_alloced(&self, b: &BlkId, is_thread_safe: bool) -> bool;
-
-    /// Start loading from persistent storage - called at the beginning of recovery
-    ///
-    /// This method:
-    /// 1. Sets state to Loading/Recovering
-    /// 2. Loads the bitmap from the provided buffer into the allocator
-    ///
-    /// Default implementation returns an error for non-persistent allocators
-    fn load_start(&mut self, _buffer: IOBuffer) -> Result<(), String>;
-
-    /// Finalize loading from persistent storage - called at the end of recovery
-    ///
-    /// This method:
-    /// 1. Finalizes any pending operations (reserves/frees)
-    /// 2. Reloads allocator-specific state (e.g., free queues, caches)
-    /// 3. Moves to Active state
-    ///
-    /// Default implementation does nothing for non-persistent allocators
-    async fn load_finalize(&mut self) {}
 
     /// Convert to string representation
     fn to_string(&self) -> String;

@@ -89,8 +89,8 @@ impl IOManagerImplTrait for IOManagerImpl {
         tokio::task::yield_now().await
     }
 
-    fn sleep(duration: std::time::Duration) -> impl Future<Output = ()> + Send {
-        tokio::time::sleep(duration)
+    async fn sleep(duration: std::time::Duration) {
+        tokio::time::sleep(duration).await
     }
 
     fn run_test<F>(fut: F)

@@ -96,6 +96,7 @@ pub mod collector_vec;
 pub mod id_reserver;
 pub mod rcu_ptr;
 pub mod reactor_local;
+pub mod simple_cache;
 pub mod stream_tracker;
 
 // Re-export commonly used types
@@ -116,6 +117,7 @@ pub use bytes::{Bytes, BytesMut};
 pub use collector_hashmap::{CollectorHashMap, Mergeable};
 pub use id_reserver::IdReserver;
 pub use rcu_ptr::RcuPtr;
+pub use simple_cache::{RefCounted, SimpleCache, Weighted};
 pub use stream_tracker::{StreamStatus, StreamTracker, StreamTrackerAutoTruncate, StreamTrackerManual};
 
 // Type aliases are now defined in bitset module and re-exported above

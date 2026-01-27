@@ -95,15 +95,19 @@ pub struct Cp {
     
     /// Checkpoint ID
     cp_id: CpId,
+    
+    /// Reference to CP Manager for triggering flush
+    cp_mgr: std::sync::Arc<crate::checkpoint::cp_mgr::CpManager>,
 }
 
 impl Cp {
     /// Create a new checkpoint
-    pub fn new(cp_id: CpId) -> Self {
+    pub fn new(cp_id: CpId, cp_mgr: std::sync::Arc<crate::checkpoint::cp_mgr::CpManager>) -> Self {
         Self {
             status: UnsafeCell::new(CpStatus::Unknown as u8),
             enter_cnt: AtomicI64::new(1),  // Start at 1 (CpManager's implicit guard)
             cp_id,
+            cp_mgr,
         }
     }
     
@@ -130,11 +134,6 @@ impl Cp {
         self.enter_cnt.fetch_add(1, Ordering::AcqRel) + 1
     }
     
-    /// Decrement enter count
-    pub fn decrement_enter_cnt(&self) -> i64 {
-        self.enter_cnt.fetch_sub(1, Ordering::AcqRel) - 1
-    }
-    
     /// Decrement enter count and test if zero
     pub fn decrement_enter_cnt_testz(&self) -> bool {
         self.enter_cnt.fetch_sub(1, Ordering::AcqRel) == 1
@@ -157,16 +156,6 @@ impl Cp {
 }
 
 // Cp is no longer Clone - use Arc<Cp> for shared ownership
-
-impl Default for Cp {
-    fn default() -> Self {
-        Self {
-            status: UnsafeCell::new(CpStatus::Unknown as u8),
-            enter_cnt: AtomicI64::new(0),
-            cp_id: -1,
-        }
-    }
-}
 
 impl std::fmt::Debug for Cp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

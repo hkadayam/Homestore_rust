@@ -35,29 +35,43 @@ pub struct MetaBlkHeader {
     pub data_crc: u32,           // CRC32 for the data (not the header)
     pub next_bid: BlkId,         // Next block in chain (invalid if this is last)
     pub overflow_bid: BlkId,     // Overflow block for large data (when not inlined)
+    pub name: [u8; 32],          // Name for this metablk
 }
 
 impl MetaBlkHeader {
     pub const SIZE: usize = META_BLK_HEADER_SIZE;
     
-    pub fn new() -> Self {
+    pub fn new(name: &str) -> Self {
+        let mut name_bytes = [0u8; 32];
+        let bytes = name.as_bytes();
+        let copy_len = bytes.len().min(31); // Leave room for null terminator
+        name_bytes[..copy_len].copy_from_slice(&bytes[..copy_len]);
+        
         Self {
             magic: META_BLK_HEADER_MAGIC,
             data_size: 0,
             data_crc: 0,
             next_bid: BlkId::default(),
             overflow_bid: BlkId::default(), // Default to inlined
+            name: name_bytes,
         }
     }
     
     pub fn is_valid(&self) -> bool {
         self.magic == META_BLK_HEADER_MAGIC
     }
+    
+    /// Get the name from the header as a String
+    pub fn get_name(&self) -> String {
+        // Find the null terminator
+        let end = self.name.iter().position(|&b| b == 0).unwrap_or(32);
+        String::from_utf8_lossy(&self.name[..end]).to_string()
+    }
 }
 
 impl Default for MetaBlkHeader {
     fn default() -> Self {
-        Self::new()
+        Self::new("")
     }
 }
 
@@ -85,12 +99,12 @@ impl Clone for MetaBlk {
 }
 
 impl MetaBlk {
-    /// Create a new MetaBlk
-    pub fn new(blkid: BlkId, estimated_size: usize) -> Self {
+    /// Create a new MetaBlk with a name
+    pub fn new(blkid: BlkId, estimated_size: usize, name: &str) -> Self {
         let mut buffer = IOBuffer::new(estimated_size);
         
         // Initialize header in buffer
-        let mut header = MetaBlkHeader::new();
+        let mut header = MetaBlkHeader::new(name);
         header.data_size = 0;
         header.next_bid = BlkId::default();
         header.overflow_bid = BlkId::default(); // Default to inlined

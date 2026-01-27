@@ -378,6 +378,46 @@ impl DeviceManager {
     pub fn get_vdev(&self, vdev_name: &str) -> Option<Arc<VirtualDev>> {
         self.state.lock().unwrap().all_vdevs.get(vdev_name).map(Arc::clone)
     }
+    
+    /// Expand a virtual device with a new chunk for a stream
+    /// 
+    /// # Arguments
+    /// * `vdev` - Virtual device to expand (must be Dynamic)
+    /// * `stream_id` - Stream ID to assign to the new chunk (must be non-zero)
+    /// * `chunk_size` - Size of the new chunk
+    pub async fn expand_vdev(
+        &self,
+        vdev: &VirtualDev,
+        stream_id: u64,
+        chunk_size: u64,
+    ) -> io::Result<Arc<Chunk>> {
+        // Get dev_type from vdev (cached field - no atomic load!)
+        let dev_type = vdev.hs_dev_type();
+        
+        // Get pdevs for this device type
+        let pdevs = self.get_pdevs_by_dev_type(dev_type);
+        if pdevs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("No physical devices of type {:?} available", dev_type)));
+        }
+        
+        // Create chunk ID allocator callback
+        let state = Arc::clone(&self.state);
+        let allocate_chunk_id = move || {
+            let mut guard = state.lock().unwrap();
+            let id = guard.chunk_id_bm.get_next_reset_bit(0);
+            if id == sisl_rust::bitset::NPOS {
+                None
+            } else {
+                guard.chunk_id_bm.set_bit(id);
+                Some(id as u32)
+            }
+        };
+        
+        // Call VirtualDev's expand
+        vdev.expand(stream_id, chunk_size, &pdevs, allocate_chunk_id).await
+    }
        
     /// Create physical device info
     /// Get device open flags

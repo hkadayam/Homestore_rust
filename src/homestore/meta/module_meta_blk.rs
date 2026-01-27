@@ -201,7 +201,7 @@ impl<T: Default> ModuleMetaBlk<T> {
         }
         
         // Allocate MetaBlk upfront (not written to disk yet)
-        let meta_blk = client.create_meta_blk(Some(buffer_size)).await?;
+        let meta_blk = client.create_meta_blk(name, Some(buffer_size)).await?;
         
         Ok(Self {
             client,

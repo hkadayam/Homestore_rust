@@ -408,6 +408,7 @@ impl PhysicalDev {
         chunk_ids: &[u32],
         vdev_id: u32,
         size: u64,
+        stream_id: u64,
     ) -> io::Result<Vec<Arc<Chunk>>> {
         let mut ret_chunks = Vec::new();
         let mut prov = self.chunk_provisioner.lock().await;
@@ -460,6 +461,10 @@ impl PhysicalDev {
                     cit as u32,
                     &[],
                 )?;
+                
+                // Set stream_id
+                cinfo.set_stream_id(stream_id);
+                cinfo.compute_checksum();
 
                 // Write chunk info to buffer
                 let cinfo_bytes = unsafe {

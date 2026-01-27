@@ -345,7 +345,7 @@ impl MetaClient {
     
     /// Allocate a fresh meta block for this client. It Just allocates a block, doesn't chain it yet (chaining 
     /// happens on write). Returns a MetaBlk with  which caller can use to write their meta blk information.
-    pub async fn create_meta_blk(&self, estimated_data_size: Option<usize>) -> io::Result<MetaBlk> {
+    pub async fn create_meta_blk(&self, name: Option<&str>, estimated_data_size: Option<usize>) -> io::Result<MetaBlk> {
         let client_name = self.client_name().await;
         
         // Calculate number of blocks to be inlined and alloc a block for it.
@@ -359,10 +359,11 @@ impl MetaClient {
                 format!("Failed to allocate block for client {}", client_name)));
         }
                 
-        println!("Allocated fresh meta block {:?} for client {}", blkid.unwrap(), client_name);
+        println!("Allocated fresh meta block {:?} for client {} (name: {:?})", 
+                 blkid.unwrap(), client_name, name);
 
         // Create fresh MetaBlk (is_fresh=true by default in new())
-        let meta_blk = MetaBlk::new(blkid.unwrap(), nblks as usize * block_size);
+        let meta_blk = MetaBlk::new(blkid.unwrap(), nblks as usize * block_size, name);
 
         Ok(meta_blk)
     }

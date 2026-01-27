@@ -39,10 +39,11 @@ pub struct ChunkInfo {
     pub vdev_id: u32,             // Virtual device id this chunk hosts. u32::MAX if chunk is free
     pub chunk_id: u32,            // ID for this chunk - unique for entire homestore
     pub chunk_ordinal: u32,       // Chunk ordinal within the vdev on this pdev
+    pub stream_id: u64,           // Stream ID this chunk belongs to (0 = unassigned/default)
     pub chunk_allocated: u8,      // Is chunk allocated or free (0x00 = free, 0x01 = allocated)
     pub checksum: u16,            // checksum of this chunk info
-    // Pad the header to a fixed 512 bytes
-    pub padding: [u8; 289],
+    // Pad the header to a fixed 512 bytes (reduced from 289 to 281 for stream_id)
+    pub padding: [u8; 281],
     pub chunk_selector_private: [u8; 64], // Chunk selector private area
     pub user_private: [u8; 128],  // Opaque user of the chunk information
 }
@@ -59,9 +60,10 @@ impl ChunkInfo {
             vdev_id: 0,
             chunk_id: 0,
             chunk_ordinal: 0,
+            stream_id: 0,  // 0 = unassigned/default
             chunk_allocated: 0x00,
             checksum: 0,
-            padding: [0; 289],
+            padding: [0; 281],
             chunk_selector_private: [0; 64],
             user_private: [0; 128],
         }
@@ -89,6 +91,21 @@ impl ChunkInfo {
             let len = std::cmp::min(data.len(), Self::USER_PRIVATE_SIZE);
             self.user_private[..len].copy_from_slice(&data[..len]);
         }
+    }
+
+    /// Check if chunk is assigned to a stream
+    pub fn has_stream(&self) -> bool {
+        self.stream_id != 0
+    }
+    
+    /// Get the stream ID (0 if unassigned)
+    pub fn get_stream_id(&self) -> u64 {
+        self.stream_id
+    }
+    
+    /// Set the stream ID
+    pub fn set_stream_id(&mut self, stream_id: u64) {
+        self.stream_id = stream_id;
     }
 
     pub fn compute_checksum(&mut self) {

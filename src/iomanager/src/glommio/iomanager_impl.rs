@@ -22,13 +22,6 @@ impl IOManagerImplTrait for IOManagerImpl {
         reactor.spawn_future(Box::pin(fut));
     }
     
-    fn spawn_local<F>(reactor: &Reactor, fut: F)
-    where
-        F: Future<Output = ()> + 'static,
-    {
-        reactor.spawn_local_future(Box::pin(fut));
-    }
-    
     async fn spawn_waitable<F, R>(reactor: &Reactor, fut: F) -> R
     where
         F: Future<Output = R> + 'static + Send,
@@ -79,10 +72,6 @@ impl IOManagerImplTrait for IOManagerImpl {
     async fn yield_now() {
         // Use glommio's smart yielding - only yields if necessary
         glommio::yield_if_needed().await
-    }
-
-    fn sleep(duration: std::time::Duration) -> impl Future<Output = ()> + Send {
-        glommio::timer::sleep(duration)
     }
 
     fn run_test<F>(fut: F)

@@ -116,16 +116,11 @@ impl Managers {
     pub async fn restart() {
         unsafe {
             if let Some(mgrs) = MANAGERS.take() {
-                // Shutdown CP timer if initialized
-                if let Some(ref cp_mgr) = mgrs.cp_manager {
-                    cp_mgr.shutdown();
-                }
-                
                 // Close DeviceManager if initialized
                 if let Some(dev_mgr) = mgrs.device_manager {
                     let _ = dev_mgr.close_devices().await;
                 }
-                // MetaBlkManager doesn't need explicit cleanup
+                // MetaBlkManager and CpManager don't need explicit cleanup
             }
         }
     }

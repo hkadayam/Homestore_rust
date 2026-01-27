@@ -363,26 +363,35 @@ mod tests {
         let tracker = BlkReadTracker::new();
         let blkid = BlkId::new(0, 1, 0);
 
-        // Should complete immediately since no pending reads (fast path)
-        tracker.wait_on(&blkid).await.expect("Wait should succeed");
+        // Should complete immediately since no pending reads
+        let result = tracker.wait_on(&blkid).await;
+        assert!(result.is_ok());
     }
 
     #[iomgr::iomanager_test]
     async fn test_wait_on_with_pending_reads() {
-        let tracker = Arc::new(BlkReadTracker::new());
+        let tracker = BlkReadTracker::new();
         let blkid = BlkId::new(0, 1, 0);
 
         // Insert a read
         tracker.insert(&blkid);
 
-        // Create a wait future
-        let wait_future = tracker.wait_on(&blkid);
+        // Spawn a task to wait on it
+        let tracker_clone = Arc::new(tracker);
+        let tracker_ref = Arc::clone(&tracker_clone);
+        let wait_task = iomgr::spawn(async move {
+            tracker_ref.wait_on(&blkid).await
+        });
+
+        // Give the wait task a moment to register
+        iomgr::sleep(std::time::Duration::from_millis(10)).await;
+
+        // Remove the read - should unblock the waiter
+        tracker_clone.remove(&blkid);
         
-        // Remove the read immediately - this should trigger any waiters
-        tracker.remove(&blkid);
-        
-        // Now await should complete
-        wait_future.await.expect("Wait should succeed");
+        // Wait task should complete successfully
+        let result = wait_task.await.unwrap();
+        assert!(result.is_ok());
     }
 
     #[test]
@@ -414,15 +423,22 @@ mod tests {
         tracker.insert(&blkid);
         
         let tracker_arc = Arc::new(tracker);
+        let tracker_ref = Arc::clone(&tracker_arc);
         
-        // Create wait future
-        let wait_future = tracker_arc.wait_on(&blkid);
+        // Wait on it - should wait for all ranges to be free
+        let wait_task = iomgr::spawn(async move {
+            tracker_ref.wait_on(&blkid).await
+        });
+        
+        // Give the wait task a moment to register
+        iomgr::sleep(std::time::Duration::from_millis(10)).await;
         
         // Remove the read - should unblock the waiter
         tracker_arc.remove(&blkid);
         
         // Wait should complete
-        wait_future.await.expect("Wait should succeed");
+        let result = wait_task.await.unwrap();
+        assert!(result.is_ok());
     }
 }
 

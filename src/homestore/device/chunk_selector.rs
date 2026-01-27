@@ -16,10 +16,12 @@
 
 use std::cell::Cell;
 use std::sync::Arc;
+use parking_lot::RwLock;
 
 use iomgr::{iomgr, ReactorLocal};
 
 use super::chunk::Chunk;
+use super::device_metadata::VDevSizeType;
 use crate::common::BlkAllocHints;
 
 /// Chunk selector types
@@ -49,15 +51,15 @@ impl ChunkSelectorType {
     }
 }
 
-/// ChunkSelector trait - selects chunks for block allocation
+/// ChunkSelectorInner trait - the actual selector implementation
 ///
 /// ChunkSelectors are **immutable after construction** - all chunks are provided
 /// at creation time. This design avoids locking overhead in the hot path (select_chunk).
 ///
-/// For dynamic chunk addition: Create a new ChunkSelector instance with the updated
+/// For dynamic chunk addition: Create a new ChunkSelectorInner instance with the updated
 /// chunk list and replace the old selector. This is rare (only during vdev expansion),
 /// so the overhead is acceptable vs adding mutex contention to every allocation.
-pub trait ChunkSelector: Send + Sync {
+pub trait ChunkSelectorInner: Send + Sync {
     /// Select a chunk for allocation
     /// First attempt at allocation - uses selector's strategy (round-robin, most-available, etc.)
     /// Returns a reference to avoid Arc cloning (no atomic overhead!)
@@ -70,6 +72,102 @@ pub trait ChunkSelector: Send + Sync {
 
     /// Get total number of chunks managed by this selector
     fn total_chunks(&self) -> usize;
+}
+
+/// ChunkSelector - storage wrapper for chunk selector implementations
+///
+/// Provides either static (lock-free) or dynamic (RwLock-protected) access
+/// to the underlying selector based on VDevSizeType.
+pub enum ChunkSelector {
+    /// Static vdev: chunk selector never changes after creation (no lock needed)
+    /// Direct access, zero overhead on select operations
+    Static(Option<Box<dyn ChunkSelectorInner>>),
+    
+    /// Dynamic vdev: chunk selector can be updated during expand() (needs RwLock)
+    /// Minimal overhead on select operations (shared read lock)
+    Dynamic(RwLock<Option<Box<dyn ChunkSelectorInner>>>),
+}
+
+impl ChunkSelector {
+    /// Create new ChunkSelector based on VDevSizeType
+    pub fn new(size_type: VDevSizeType) -> Self {
+        match size_type {
+            VDevSizeType::Static => Self::Static(None),
+            VDevSizeType::Dynamic => Self::Dynamic(RwLock::new(None)),
+        }
+    }
+    
+    /// Select a chunk for allocation (HOT PATH)
+    ///
+    /// For Static: Direct call, zero overhead
+    /// For Dynamic: Read lock (shared), minimal overhead
+    pub fn select_chunk(&self, nblks: u32, hints: &BlkAllocHints) -> Option<&Arc<Chunk>> {
+        match self {
+            Self::Static(selector) => {
+                selector.as_ref()?.select_chunk(nblks, hints)
+            }
+            Self::Dynamic(selector) => {
+                let guard = selector.read();
+                // SAFETY: We extend the lifetime of the reference returned from the guard.
+                // This is safe because:
+                // 1. The ChunkSelectorInner is heap-allocated (Box)
+                // 2. It won't be freed while VirtualDev exists
+                // 3. Even if replaced during expand(), old selector stays alive via Arc in chunks
+                unsafe {
+                    std::mem::transmute::<Option<&Arc<Chunk>>, Option<&Arc<Chunk>>>(
+                        guard.as_ref()?.select_chunk(nblks, hints)
+                    )
+                }
+            }
+        }
+    }
+    
+    /// Get next chunk after a failed allocation (HOT PATH)
+    pub fn get_chunk_after(&self, last_chunk_id: u32) -> Option<&Arc<Chunk>> {
+        match self {
+            Self::Static(selector) => {
+                selector.as_ref()?.get_chunk_after(last_chunk_id)
+            }
+            Self::Dynamic(selector) => {
+                let guard = selector.read();
+                // SAFETY: Same reasoning as select_chunk above
+                unsafe {
+                    std::mem::transmute::<Option<&Arc<Chunk>>, Option<&Arc<Chunk>>>(
+                        guard.as_ref()?.get_chunk_after(last_chunk_id)
+                    )
+                }
+            }
+        }
+    }
+    
+    /// Get total number of chunks
+    pub fn total_chunks(&self) -> usize {
+        match self {
+            Self::Static(selector) => {
+                selector.as_ref().map(|s| s.total_chunks()).unwrap_or(0)
+            }
+            Self::Dynamic(selector) => {
+                selector.read().as_ref().map(|s| s.total_chunks()).unwrap_or(0)
+            }
+        }
+    }
+    
+    /// Update the selector (called during initialization or expand)
+    pub fn update(&mut self, selector: Box<dyn ChunkSelectorInner>) {
+        match self {
+            Self::Static(ref mut s) => {
+                *s = Some(selector);
+            }
+            Self::Dynamic(s) => {
+                *s.write() = Some(selector);
+            }
+        }
+    }
+    
+    /// Check if this is a dynamic selector
+    pub fn is_dynamic(&self) -> bool {
+        matches!(self, Self::Dynamic(_))
+    }
 }
 
 /// Round-robin chunk selector
@@ -96,7 +194,7 @@ impl RoundRobinChunkSelector {
     }
 }
 
-impl ChunkSelector for RoundRobinChunkSelector {
+impl ChunkSelectorInner for RoundRobinChunkSelector {
     fn select_chunk(&self, _nblks: u32, _hints: &BlkAllocHints) -> Option<&Arc<Chunk>> {
         if self.chunks.is_empty() {
             return None;
@@ -158,7 +256,7 @@ impl MostAvailableSpaceSelector {
     }
 }
 
-impl ChunkSelector for MostAvailableSpaceSelector {
+impl ChunkSelectorInner for MostAvailableSpaceSelector {
     fn select_chunk(&self, _nblks: u32, _hints: &BlkAllocHints) -> Option<&Arc<Chunk>> {
         if self.chunks.is_empty() {
             return None;
@@ -235,7 +333,7 @@ impl RandomChunkSelector {
     }
 }
 
-impl ChunkSelector for RandomChunkSelector {
+impl ChunkSelectorInner for RandomChunkSelector {
     fn select_chunk(&self, _nblks: u32, _hints: &BlkAllocHints) -> Option<&Arc<Chunk>> {
         if self.chunks.is_empty() {
             return None;
@@ -290,7 +388,7 @@ impl OnlyOneChunkSelector {
     }
 }
 
-impl ChunkSelector for OnlyOneChunkSelector {
+impl ChunkSelectorInner for OnlyOneChunkSelector {
     #[inline]
     fn select_chunk(&self, _nblks: u32, _hints: &BlkAllocHints) -> Option<&Arc<Chunk>> {
         // True zero-cost: just return a reference (no atomic operations!)

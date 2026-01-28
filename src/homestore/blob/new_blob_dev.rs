@@ -28,19 +28,23 @@ use std::collections::HashMap;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
-use crate::homestore::device::virtual_dev::VirtualDev;
-use crate::homestore::meta::meta_client::MetaClient;
+use crate::device::virtual_dev::VirtualDev;
+use crate::meta::meta_client::MetaClient;
 
 use super::stream_base::{StreamBase, StreamId};
 use super::blk_stream::BlkStream;
 use super::append_only_stream::AppendOnlyStream;
+use super::fixed_blk_stream::FixedBlkStream;
 use super::blob_device_mgr::StreamInfo;
 
 /// Stream type identifier
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StreamType {
-    /// Block-level stream (read/write/invalidate individual blocks)
+    /// Block-level stream (random access, no WriteUnits)
     BlkStream,
+    
+    /// Fixed block stream (append with WriteUnits, checkpoint-based flush)
+    FixedBlkStream,
     
     /// Append-only stream (sequential writes, no reads)
     AppendOnlyStream,
@@ -84,6 +88,9 @@ pub struct BlobDevice {
     /// BlkStreams (stream_id -> BlkStream)
     blk_streams: RwLock<HashMap<StreamId, Arc<BlkStream>>>,
     
+    /// FixedBlkStreams (stream_id -> FixedBlkStream)
+    fixed_blk_streams: RwLock<HashMap<StreamId, Arc<FixedBlkStream>>>,
+    
     /// AppendOnlyStreams (stream_id -> AppendOnlyStream)
     append_streams: RwLock<HashMap<StreamId, Arc<AppendOnlyStream>>>,
     
@@ -103,6 +110,7 @@ impl BlobDevice {
             vdev,
             meta_client,
             blk_streams: RwLock::new(HashMap::new()),
+            fixed_blk_streams: RwLock::new(HashMap::new()),
             append_streams: RwLock::new(HashMap::new()),
             next_stream_id: std::sync::atomic::AtomicU64::new(1),
         })
@@ -122,6 +130,7 @@ impl BlobDevice {
         streams_info: HashMap<u64, StreamInfo>,
     ) -> io::Result<Self> {
         let mut blk_streams = HashMap::new();
+        let mut fixed_blk_streams = HashMap::new();
         let mut append_streams = HashMap::new();
         let mut max_stream_id = 0u64;
         
@@ -143,6 +152,7 @@ impl BlobDevice {
             println!("Loading {} stream {} with {} chunks", 
                 match stream_metadata.stream_type {
                     StreamType::BlkStream => "BlkStream",
+                    StreamType::FixedBlkStream => "FixedBlkStream",
                     StreamType::AppendOnlyStream => "AppendOnlyStream",
                     StreamType::IndexedLogStream => "IndexedLogStream",
                 },
@@ -153,13 +163,37 @@ impl BlobDevice {
             // Load stream based on type
             match stream_metadata.stream_type {
                 StreamType::BlkStream => {
+                    // Build ordered chunk_metablks Vec based on chunk_list order
+                    let chunk_metablks: Vec<MetaBlk> = stream_metadata.chunk_list
+                        .iter()
+                        .filter_map(|chunk_id| stream_info.chunk_metablks.get(chunk_id).cloned())
+                        .collect();
+                    
                     let stream = BlkStream::load(
                         vdev.clone(),
                         stream_metadata,
                         stream_base_mblk,
+                        chunk_metablks,
                         meta_client.clone(),
                     ).await?;
                     blk_streams.insert(stream_id, Arc::new(stream));
+                }
+                
+                StreamType::FixedBlkStream => {
+                    // Build ordered chunk_metablks Vec based on chunk_list order
+                    let chunk_metablks: Vec<MetaBlk> = stream_metadata.chunk_list
+                        .iter()
+                        .filter_map(|chunk_id| stream_info.chunk_metablks.get(chunk_id).cloned())
+                        .collect();
+                    
+                    let stream = FixedBlkStream::load(
+                        vdev.clone(),
+                        stream_metadata,
+                        stream_base_mblk,
+                        chunk_metablks,
+                        meta_client.clone(),
+                    ).await?;
+                    fixed_blk_streams.insert(stream_id, Arc::new(stream));
                 }
                 
                 StreamType::AppendOnlyStream => {
@@ -184,6 +218,7 @@ impl BlobDevice {
             vdev,
             meta_client,
             blk_streams: RwLock::new(blk_streams),
+            fixed_blk_streams: RwLock::new(fixed_blk_streams),
             append_streams: RwLock::new(append_streams),
             next_stream_id: std::sync::atomic::AtomicU64::new(max_stream_id + 1),
         };
@@ -221,6 +256,28 @@ impl BlobDevice {
                 
                 if !orphaned_chunks.is_empty() {
                     println!("BlkStream {}: Deleting {} orphaned chunks (VDev has {}, metadata has {})",
+                        stream_id, orphaned_chunks.len(), vdev_chunks.len(), metadata_set.len());
+                    
+                    for chunk_id in orphaned_chunks {
+                        self.vdev.remove_chunk(chunk_id).await?;
+                    }
+                }
+                continue;
+            }
+            
+            // Try FixedBlkStream
+            if let Some(stream) = self.fixed_blk_streams.read().get(stream_id) {
+                let metadata_chunks = stream.get_chunk_list();
+                let metadata_set: HashSet<u32> = metadata_chunks.into_iter().collect();
+                
+                // Find chunks in VDev but NOT in metadata (set difference)
+                let orphaned_chunks: Vec<u32> = vdev_chunks.iter()
+                    .filter(|chunk_id| !metadata_set.contains(chunk_id))
+                    .copied()
+                    .collect();
+                
+                if !orphaned_chunks.is_empty() {
+                    println!("FixedBlkStream {}: Deleting {} orphaned chunks (VDev has {}, metadata has {})",
                         stream_id, orphaned_chunks.len(), vdev_chunks.len(), metadata_set.len());
                     
                     for chunk_id in orphaned_chunks {
@@ -270,7 +327,7 @@ impl BlobDevice {
         
         // Create empty metablk
         let meta_name = format!("{}_bdev_stream_base_{}", self.device_type, stream_id);
-        let stream_mblk = self.meta_client.create_meta_blk(meta_name).await?;
+        let stream_mblk = self.meta_client.create_meta_blk(&meta_name, None).await?;
         
         // Pass metadata + metablk to stream - it will write after initialization
         let stream = BlkStream::create(
@@ -281,6 +338,42 @@ impl BlobDevice {
         ).await?;
         
         self.blk_streams.write().insert(stream_id, Arc::new(stream));
+        
+        Ok(stream_id)
+    }
+    
+    /// Create a new FixedBlkStream
+    pub async fn create_fixed_blk_stream(
+        &self, 
+        chunk_size: u64, 
+        max_chunks_in_pool: usize,
+        config: Option<super::fixed_blk_stream::FixedBlkStreamConfig>
+    ) -> io::Result<StreamId> {
+        let stream_id = self.next_stream_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        
+        // Create stream metadata (but don't write yet!)
+        let stream_metadata = StreamMetadata {
+            stream_id,
+            stream_type: StreamType::FixedBlkStream,
+            chunk_list: Vec::new(),
+            chunk_size,
+            max_chunks_in_pool,
+        };
+        
+        // Create empty metablk
+        let meta_name = format!("{}_bdev_stream_base_{}", self.device_type, stream_id);
+        let stream_mblk = self.meta_client.create_meta_blk(&meta_name, None).await?;
+        
+        // Pass metadata + metablk to stream - it will write after initialization
+        let stream = FixedBlkStream::create(
+            self.vdev.clone(),
+            stream_metadata,
+            stream_mblk,
+            self.meta_client.clone(),
+            config,
+        ).await?;
+        
+        self.fixed_blk_streams.write().insert(stream_id, Arc::new(stream));
         
         Ok(stream_id)
     }
@@ -300,7 +393,7 @@ impl BlobDevice {
         
         // Create empty metablk
         let meta_name = format!("{}_bdev_stream_base_{}", self.device_type, stream_id);
-        let stream_mblk = self.meta_client.create_meta_blk(meta_name).await?;
+        let stream_mblk = self.meta_client.create_meta_blk(&meta_name, None).await?;
         
         // Pass metadata + metablk to stream - it will write after initialization
         let stream = AppendOnlyStream::new(

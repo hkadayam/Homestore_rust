@@ -26,7 +26,8 @@ use super::cp::*;
 use sisl_rust::RcuPtr;
 use crate::meta::ModuleMetaBlk;
 use crate::common::managers;
-use crate::common::utils::{now, get_elapsed_duration};
+// TODO: Re-enable when utils module is implemented
+// use crate::common::utils::{now, get_elapsed_duration};
 use iomgr;
 
 /// CP Manager superblock structure

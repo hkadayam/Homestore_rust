@@ -14,11 +14,11 @@ use crossbeam::queue::SegQueue;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::homestore::device::virtual_dev::VirtualDev;
-use crate::homestore::meta::meta_client::MetaClient;
-use crate::homestore::meta::meta_blk::MetaBlk;
-use crate::homestore::common::managers::DeviceManager;
-use crate::homestore::blob::types::BlkId;
+use crate::device::virtual_dev::VirtualDev;
+use crate::meta::meta_client::MetaClient;
+use crate::meta::meta_blk::MetaBlk;
+use crate::common::managers::DeviceManager;
+use crate::blob::types::BlkId;
 use iomgr::IOBuffer;
 
 // Import common stream infrastructure

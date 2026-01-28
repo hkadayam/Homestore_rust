@@ -338,15 +338,18 @@ impl PhysicalDev {
     }
 
     /// Create a single chunk
+    /// 
+    /// Allocates a chunk slot and computes chunk_id using formula:
+    ///   chunk_id = (pdev_id + 1) * slot_number
     pub async fn create_chunk(
         self: &Arc<Self>,
-        chunk_id: u32,
         vdev_id: u32,
         size: u64,
         ordinal: u32,
         user_private: &[u8],
     ) -> io::Result<Arc<Chunk>> {
         let mut prov = self.chunk_provisioner.lock().await;
+        let pdev_id = self.pdev_info.pdev_id;
         
         // Find and allocate slot
         let cslot = {
@@ -365,6 +368,9 @@ impl PhysicalDev {
             slots.set_bit(slot as u64);
             slot
         };
+
+        // Compute chunk_id using formula: chunk_id = (pdev_id + 1) * slot_number
+        let chunk_id = ((pdev_id + 1) as u64 * cslot) as u32;
 
         // Populate chunk info
         let mut cinfo = ChunkInfo::new();
@@ -403,17 +409,30 @@ impl PhysicalDev {
     }
 
     /// Create multiple chunks in batch
+    /// 
+    /// Allocates chunk slots, computes chunk IDs using formula:
+    ///   chunk_id = (pdev_id + 1) * slot_number
+    /// 
+    /// Each chunk is assigned an ordinal (starting from `start_ordinal`) 
+    /// which allows VirtualDev to sort chunks for ordered access.
+    /// 
+    /// # Arguments
+    /// * `vdev_id` - Virtual device ID these chunks belong to
+    /// * `num_chunks` - Number of chunks to create
+    /// * `size` - Size of each chunk
+    /// * `start_ordinal` - Starting ordinal for the first chunk (increments by 1 for each subsequent chunk)
     pub async fn create_chunks(
         self: &Arc<Self>,
-        chunk_ids: &[u32],
         vdev_id: u32,
+        num_chunks: u32,
         size: u64,
-        stream_id: u64,
+        start_ordinal: u32,
     ) -> io::Result<Vec<Arc<Chunk>>> {
         let mut ret_chunks = Vec::new();
         let mut prov = self.chunk_provisioner.lock().await;
-        let mut chunks_remaining = chunk_ids.len();
-        let mut cit = 0usize;
+        let mut chunks_remaining = num_chunks as usize;
+        let pdev_id = self.pdev_info.pdev_id;
+        let mut cur_ordinal = start_ordinal;
 
         while chunks_remaining > 0 {
             // Find contiguous reset bits
@@ -449,7 +468,14 @@ impl PhysicalDev {
                 let cslot = b.start_bit + i as u64;
                 let offset = (i as usize) * ChunkInfo::SIZE;
                 
-                // Create and populate chunk info
+                // Compute chunk_id using formula: chunk_id = (pdev_id + 1) * slot_number
+                let chunk_id = ((pdev_id + 1) as u64 * cslot) as u32;
+                
+                // Use current ordinal and increment for next chunk
+                let ordinal = cur_ordinal;
+                cur_ordinal += 1;
+                
+                // Create and populate chunk info (includes checksum computation)
                 let mut cinfo = ChunkInfo::new();
                 Self::populate_chunk_info_locked(
                     &self,
@@ -457,14 +483,10 @@ impl PhysicalDev {
                     &mut cinfo,
                     vdev_id,
                     size,
-                    chunk_ids[cit],
-                    cit as u32,
+                    chunk_id,
+                    ordinal,
                     &[],
                 )?;
-                
-                // Set stream_id
-                cinfo.set_stream_id(stream_id);
-                cinfo.compute_checksum();
 
                 // Write chunk info to buffer
                 let cinfo_bytes = unsafe {
@@ -479,7 +501,6 @@ impl PhysicalDev {
                 let chunk = Arc::new(Chunk::new(cinfo, cslot as u32, Arc::clone(self)));
                 
                 temp_chunks.push(chunk);
-                cit += 1;
             }
 
             // Set bits in the bitset
@@ -495,7 +516,8 @@ impl PhysicalDev {
             // Add chunks to result, HashMap, and log
             for chunk in temp_chunks {
                 let chunk_id = chunk.info().chunk_id;
-                println!("Creating chunk {}", chunk.to_string());
+                println!("Created chunk {} (slot {}, vdev {})", chunk_id, chunk.slot_number(), vdev_id);
+                
                 prov.chunks.insert(chunk_id, Arc::clone(&chunk));
                 ret_chunks.push(chunk);
             }
@@ -518,7 +540,8 @@ impl PhysicalDev {
 
     /// Load chunks from disk
     /// Load all chunks from disk and populate internal chunk HashMap
-    pub async fn load_chunks(self: &Arc<Self>) -> io::Result<()> {
+    /// Returns a map of vdev_id -> [chunk_ids] for recovery
+    pub async fn load_chunks(self: &Arc<Self>) -> io::Result<HashMap<u32, Vec<Arc<Chunk>>>> {
         let mut prov = self.chunk_provisioner.lock().await;
 
         // Read chunk info bitmap
@@ -532,6 +555,9 @@ impl PhysicalDev {
             io::Error::new(io::ErrorKind::InvalidData, format!("Failed to deserialize bitset: {}", e))
         })?;
 
+        // Build temporary map for recovery (not stored permanently)
+        let mut chunks_by_vdev: HashMap<u32, Vec<Arc<Chunk>>> = HashMap::new();
+        
         let mut prev_bit = 0u64;
         loop {
             let b = bitset.get_next_set_bit(prev_bit);
@@ -559,18 +585,25 @@ impl PhysicalDev {
             }
 
             let chunk = Arc::new(Chunk::new(cinfo, b as u32, Arc::clone(self)));
+            let chunk_id = cinfo.chunk_id;
+            let vdev_id = cinfo.vdev_id;
 
             // Add to chunk data area
             prov.chunk_data_area
                 .insert(cinfo.chunk_start_offset..cinfo.chunk_start_offset + cinfo.chunk_size);
             
             // Add to chunk HashMap indexed by chunk_id
-            prov.chunks.insert(cinfo.chunk_id, chunk);
+            prov.chunks.insert(chunk_id, Arc::clone(&chunk));
+            
+            // Add to temporary recovery map
+            chunks_by_vdev.entry(vdev_id).or_insert_with(Vec::new).push(chunk);
 
             prev_bit = b + 1;
         }
         prov.chunk_info_slots = Some(bitset);
-        Ok(())
+        
+        // Return temporary map for recovery
+        Ok(chunks_by_vdev)
     }
 
     /// Remove a chunk
@@ -610,6 +643,168 @@ impl PhysicalDev {
         println!("Removed chunk {}", chunk.to_string());
 
         Ok(())
+    }
+
+    /// Remove multiple chunks efficiently (batches bitmap write)
+    pub async fn remove_chunks(&self, chunks: &[Arc<Chunk>]) -> io::Result<()> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        
+        println!("Removing {} chunks from pdev {}", chunks.len(), self.pdev_id());
+        
+        let mut prov = self.chunk_provisioner.lock().await;
+        
+        // Process each chunk
+        for chunk in chunks {
+            let mut cinfo = *chunk.info();
+            let chunk_id = cinfo.chunk_id;
+            
+            // Remove from chunk HashMap
+            prov.chunks.remove(&chunk_id);
+            
+            // Free chunk info in memory
+            Self::free_chunk_info_locked(&mut prov, &mut cinfo);
+            
+            // Write the freed chunk info to disk
+            let raw = unsafe {
+                std::slice::from_raw_parts(
+                    &cinfo as *const ChunkInfo as *const u8,
+                    std::mem::size_of::<ChunkInfo>(),
+                )
+            };
+            let mut freed_buf = IOBuffer::new(raw.len());
+            freed_buf.as_mut_slice().copy_from_slice(raw);
+            self.write_super_block(&freed_buf, self.chunk_info_offset_nth(chunk.slot_number()))
+                .await?;
+            
+            // Reset the info slot in bitmap (in memory only)
+            if let Some(slots) = prov.chunk_info_slots.as_mut() {
+                slots.reset_bit(chunk.slot_number() as u64);
+            }
+            
+            println!("Removed chunk {} (slot {})", chunk_id, chunk.slot_number());
+        }
+        
+        // Write bitmap once at the end (batched!)
+        if let Some(slots) = &prov.chunk_info_slots {
+            let bitmap_mem = slots.data();
+            let mut sb_buf = IOBuffer::new(bitmap_mem.len());
+            sb_buf.as_mut_slice().copy_from_slice(bitmap_mem);
+            self.write_super_block(&sb_buf, self.chunk_sb_offset()).await?;
+            println!("Updated chunk bitmap for pdev {}", self.pdev_id());
+        }
+        
+        println!("Successfully removed {} chunks from pdev {}", chunks.len(), self.pdev_id());
+        Ok(())
+    }
+
+    /// Remove all chunks for a specific VDev
+    /// 
+    /// This is used during VDev destruction and cleanup of zombied VDevs.
+    /// Filters all chunks by vdev_id and removes them.
+    pub async fn remove_chunks_for_vdev(&self, vdev_id: u32) -> io::Result<()> {
+        // Collect chunks for this vdev by filtering
+        let chunks: Vec<Arc<Chunk>> = {
+            let prov = self.chunk_provisioner.lock().await;
+            prov.chunks.values()
+                .filter(|chunk| chunk.info().vdev_id == vdev_id)
+                .cloned()
+                .collect()
+        };
+        
+        if chunks.is_empty() {
+            println!("No chunks found for vdev {} on pdev {}", vdev_id, self.pdev_id());
+            return Ok(());
+        }
+        
+        println!("Removing {} chunks for vdev {} from pdev {}", 
+            chunks.len(), vdev_id, self.pdev_id());
+        
+        // Remove chunks (this handles bitmap persistence)
+        self.remove_chunks(&chunks).await?;
+        
+        println!("Successfully removed all chunks for vdev {} from pdev {}", vdev_id, self.pdev_id());
+        Ok(())
+    }
+    
+    /// Deactivate a chunk (for pooling)
+    /// 
+    /// Marks the chunk as unallocated (chunk_allocated = 0) and persists to disk.
+    /// The chunk remains in the VDev but is eligible for reuse.
+    /// 
+    /// # Arguments
+    /// Deactivate a chunk (mark as unallocated for pooling)
+    /// 
+    /// Updates the ChunkInfo in-place without creating a new Arc<Chunk>.
+    /// 
+    /// # Arguments
+    /// * `chunk` - The chunk to deactivate
+    pub async fn deactivate_chunk(&self, chunk: &Arc<Chunk>) -> io::Result<()> {
+        let chunk_id = chunk.chunk_id();
+        
+        // Update ChunkInfo - mark as unallocated
+        let mut chunk_info = chunk.info().clone();
+        chunk_info.chunk_allocated = 0x00;
+        chunk_info.compute_checksum();
+        
+        // Persist updated ChunkInfo to disk
+        let chunk_sb_offset = self.chunk_info_offset_nth(chunk.slot_number());
+        let chunk_info_data = chunk_info.to_bytes();
+        let mut buf = IOBuffer::new(ChunkInfo::SIZE);
+        buf.as_mut_slice().copy_from_slice(&chunk_info_data);
+        self.write(&buf, chunk_sb_offset).await?;
+        
+        // Update the chunk's info in-place (using unsafe cell)
+        chunk.update_info(chunk_info);
+        
+        println!("Deactivated chunk {} for pooling", chunk_id);
+        Ok(())
+    }
+    
+    /// Reactivate a chunk with a new creation order (for reuse from pool)
+    /// 
+    /// Marks the chunk as allocated (chunk_allocated = 1), updates its creation_order
+    /// to the provided value (to maintain append semantics), and persists to disk.
+    /// Returns the updated chunk.
+    /// 
+    /// # Arguments
+    /// * `chunk_id` - ID of chunk to reactivate
+    /// * `new_creation_order` - New creation order for this chunk (should be next_creation_order)
+    /// Reactivate a chunk (mark as allocated with new creation_order)
+    /// 
+    /// Updates the ChunkInfo in-place without creating a new Arc<Chunk>.
+    /// 
+    /// # Arguments
+    /// * `chunk` - The chunk to reactivate (from pool)
+    /// * `new_creation_order` - New creation order to assign
+    pub async fn reactivate_chunk(&self, chunk: &Arc<Chunk>, new_creation_order: u32) -> io::Result<()> {
+        let chunk_id = chunk.chunk_id();
+        
+        // Update ChunkInfo - mark as allocated and update creation_order
+        let mut chunk_info = chunk.info().clone();
+        chunk_info.chunk_allocated = 0x01;
+        chunk_info.chunk_creation_order = new_creation_order;
+        chunk_info.compute_checksum();
+        
+        // Persist updated ChunkInfo to disk
+        let chunk_sb_offset = self.chunk_info_offset_nth(chunk.slot_number());
+        let chunk_info_data = chunk_info.to_bytes();
+        let mut buf = IOBuffer::new(ChunkInfo::SIZE);
+        buf.as_mut_slice().copy_from_slice(&chunk_info_data);
+        self.write(&buf, chunk_sb_offset).await?;
+        
+        // Update the chunk's info in-place (using unsafe cell)
+        chunk.update_info(chunk_info);
+        
+        println!("Reactivated chunk {} with new creation_order={}", chunk_id, new_creation_order);
+        Ok(())
+    }
+
+    /// Get all chunks (for recovery/scanning)
+    pub async fn get_all_chunks(&self) -> Vec<Arc<Chunk>> {
+        let prov = self.chunk_provisioner.lock().await;
+        prov.chunks.values().cloned().collect()
     }
 
     /// Get a specific chunk by chunk_id
@@ -657,7 +852,7 @@ impl PhysicalDev {
         cinfo.chunk_size = size;
         cinfo.vdev_id = vdev_id;
         cinfo.chunk_id = chunk_id;
-        cinfo.chunk_ordinal = ordinal;
+        cinfo.chunk_creation_order = ordinal;
         cinfo.set_allocated();
         cinfo.set_user_private(private_data);
         cinfo.compute_checksum();
@@ -1028,7 +1223,7 @@ mod tests {
         .unwrap();
         pdev.format_chunks().await.unwrap();
         let chunk = pdev
-            .create_chunk(1, 100, 1024 * 1024, 0, &[0xAA, 0xBB, 0xCC, 0xDD])
+            .create_chunk(100, 1024 * 1024, 0, &[0xAA, 0xBB, 0xCC, 0xDD])
             .await
             .unwrap();
         assert_eq!(chunk.chunk_id(), 1);
@@ -1054,7 +1249,7 @@ mod tests {
         let mut chunks = Vec::new();
         for i in 0..5 {
             let c = pdev
-                .create_chunk(100 + i, 200 + i, 1024 * 1024, i, &[i as u8; 4])
+                .create_chunk(200 + i, 1024 * 1024, i, &[i as u8; 4])
                 .await
                 .unwrap();
             chunks.push(c);
@@ -1083,7 +1278,7 @@ mod tests {
             .unwrap();
             pdev.format_chunks().await.unwrap();
             for i in 0..3 {
-                pdev.create_chunk(500 + i, 600 + i, 2 * 1024 * 1024, i, &[0x11 * (i as u8 + 1); 4])
+                pdev.create_chunk(600 + i, 2 * 1024 * 1024, i, &[0x11 * (i as u8 + 1); 4])
                     .await
                     .unwrap();
             }
@@ -1124,7 +1319,7 @@ mod tests {
         .unwrap();
         pdev.format_chunks().await.unwrap();
         let chunk = pdev
-            .create_chunk(700, 800, 1024 * 1024, 0, &[0xDE, 0xAD, 0xBE, 0xEF])
+            .create_chunk(800, 1024 * 1024, 0, &[0xDE, 0xAD, 0xBE, 0xEF])
             .await
             .unwrap();
         assert!(pdev.remove_chunk(&chunk).await.is_ok());
@@ -1149,7 +1344,7 @@ mod tests {
             let mut chunks = Vec::new();
             for i in 0..5 {
                 chunks.push(
-                    pdev.create_chunk(1000 + i, 2000 + i, 1024 * 1024, i, &[i as u8; 4])
+                    pdev.create_chunk(2000 + i, 1024 * 1024, i, &[i as u8; 4])
                         .await
                         .unwrap(),
                 );
@@ -1193,8 +1388,8 @@ mod tests {
         .unwrap();
         pdev.format_chunks().await.unwrap();
         let chunk_size = 5 * 1024 * 1024;
-        assert!(pdev.create_chunk(1500, 1600, chunk_size, 0, &[0x55; 4]).await.is_ok());
-        assert!(pdev.create_chunk(1501, 1601, chunk_size, 1, &[0x66; 4]).await.is_ok());
+        assert!(pdev.create_chunk(1600, chunk_size, 0, &[0x55; 4]).await.is_ok());
+        assert!(pdev.create_chunk(1601, chunk_size, 1, &[0x66; 4]).await.is_ok());
         pdev.close_device();
         cleanup_test_file(test_file);
     }
@@ -1214,16 +1409,18 @@ mod tests {
         pdev.format_chunks().await.unwrap();
         
         // Create multiple chunks in batch
-        let chunk_ids = vec![2000, 2001, 2002, 2003, 2004];
+        let num_chunks = 5;
         let chunk_size = 5 * 1024 * 1024;
         let vdev_id = 100;
+        let start_ordinal = 0;
         
-        let chunks = pdev.create_chunks(&chunk_ids, vdev_id, chunk_size).await.unwrap();
+        let chunks = pdev.create_chunks(vdev_id, num_chunks, chunk_size, start_ordinal).await.unwrap();
         
         // Verify all chunks were created
         assert_eq!(chunks.len(), 5);
         for (i, chunk) in chunks.iter().enumerate() {
-            assert_eq!(chunk.chunk_id(), chunk_ids[i]);
+            assert_eq!(chunk.info().chunk_creation_order, start_ordinal + i as u32);
+            assert_eq!(chunk.info().vdev_id, vdev_id);
             // TODO: Implement chunk_size() method
             // assert_eq!(chunk.chunk_size(), chunk_size);
         }
@@ -1247,11 +1444,12 @@ mod tests {
         pdev.format_chunks().await.unwrap();
         
         // Try to create more chunks than can fit
-        let chunk_ids: Vec<u32> = (3000..3100).collect(); // 100 chunks
+        let num_chunks = 100; // 100 chunks
         let chunk_size = 5 * 1024 * 1024;
         let vdev_id = 200;
+        let start_ordinal = 0;
         
-        let result = pdev.create_chunks(&chunk_ids, vdev_id, chunk_size).await;
+        let result = pdev.create_chunks(vdev_id, num_chunks, chunk_size, start_ordinal).await;
         assert!(result.is_err());
         
         pdev.close_device();

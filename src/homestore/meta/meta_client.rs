@@ -343,9 +343,9 @@ impl MetaClient {
         }
     }
     
-    /// Allocate a fresh meta block for this client. It Just allocates a block, doesn't chain it yet (chaining 
-    /// happens on write). Returns a MetaBlk with  which caller can use to write their meta blk information.
-    pub async fn create_meta_blk(&self, name: Option<&str>, estimated_data_size: Option<usize>) -> io::Result<MetaBlk> {
+    /// Create a named meta block for this client (allocates, but doesn't write yet)
+    /// Returns the MetaBlk ready for writing.
+    pub async fn create_meta_blk(&self, name: &str, estimated_data_size: Option<usize>) -> io::Result<MetaBlk> {
         let client_name = self.client_name().await;
         
         // Calculate number of blocks to be inlined and alloc a block for it.
@@ -359,13 +359,28 @@ impl MetaClient {
                 format!("Failed to allocate block for client {}", client_name)));
         }
                 
-        println!("Allocated fresh meta block {:?} for client {} (name: {:?})", 
+        println!("Allocated fresh meta block {:?} for client {} (name: {})", 
                  blkid.unwrap(), client_name, name);
 
         // Create fresh MetaBlk (is_fresh=true by default in new())
         let meta_blk = MetaBlk::new(blkid.unwrap(), nblks as usize * block_size, name);
 
         Ok(meta_blk)
+    }
+    
+    /// Get a meta block by name
+    pub async fn get_meta_blk(&self, name: &str) -> Option<MetaBlk> {
+        let state = self.state.lock().await;
+        for meta_blk in state.meta_blks.values() {
+            let header = meta_blk.header();
+            let blk_name = std::str::from_utf8(&header.name)
+                .ok()?
+                .trim_end_matches('\0');
+            if blk_name == name {
+                return Some(meta_blk.clone());
+            }
+        }
+        None
     }
     
     /// Write data to a MetaBlk (dispatches to write_new or write_existing)

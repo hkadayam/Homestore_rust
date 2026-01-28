@@ -14,10 +14,10 @@ use crossbeam::queue::SegQueue;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::homestore::device::virtual_dev::VirtualDev;
-use crate::homestore::meta::meta_client::MetaClient;
-use crate::homestore::meta::meta_blk::MetaBlk;
-use crate::homestore::blob::types::BlkId;
+use crate::device::virtual_dev::VirtualDev;
+use crate::meta::meta_client::MetaClient;
+use crate::meta::meta_blk::MetaBlk;
+use crate::blob::types::BlkId;
 use iomgr::IOBuffer;
 
 // Import common stream infrastructure
@@ -123,8 +123,8 @@ impl AppendOnlyStream {
             &stream_mblk.read_data(&meta_client.meta_vdev).await?
         ).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         
-        // Create StreamBase (takes ownership of stream_mblk)
-        let stream_base = StreamBase::new(vdev, stream_metadata, stream_mblk);
+        // Load StreamBase with existing chunks (AppendOnlyStream has no per-chunk metadata)
+        let stream_base = StreamBase::load(vdev, stream_metadata, stream_mblk, Vec::new())?;
         
         let stream = Self {
             stream_base,
@@ -226,7 +226,7 @@ impl AppendOnlyStream {
             
             // Write this chunk
             let chunk_idx = (write_offset / chunk_size) as usize;
-            self.stream_base.ensure_chunk_exists(chunk_idx).await?;
+            self.stream_base.ensure_chunk_exists(chunk_idx, None::<fn(u32) -> Option<MetaBlk>>).await?;
             self.write_to_chunk(chunk_idx, offset_in_chunk, chunk_buf).await?;
             
             write_offset += chunk_offset as u64;
@@ -273,7 +273,7 @@ impl AppendOnlyStream {
     
     /// Get current chunk list
     pub fn get_chunk_list(&self) -> Vec<u32> {
-        self.stream_base.chunks().to_vec()
+        self.stream_base.get_chunk_ids()
     }
     
     // Helper: Round up to block size
@@ -296,7 +296,7 @@ impl AppendOnlyStream {
         io_buffer: IOBuffer,
     ) -> io::Result<()> {
         let chunks = self.stream_base.chunks();
-        let chunk_id = chunks[chunk_idx];
+        let chunk_id = chunks[chunk_idx].chunk_id();
         let block_size = self.stream_base.block_size();
         
         let blk_num = (offset_in_chunk / block_size as u64) as u32;
@@ -312,7 +312,7 @@ impl AppendOnlyStream {
         let base_metadata = super::new_blob_dev::StreamMetadata {
             stream_id: self.stream_base.stream_id(),
             stream_type: super::new_blob_dev::StreamType::AppendOnlyStream,
-            chunk_list: self.stream_base.chunks().to_vec(),
+            chunk_list: self.stream_base.get_chunk_ids(),
             chunk_size: self.stream_base.chunk_size(),
             max_chunks_in_pool: self.stream_base.metadata.max_chunks_in_pool,
         };

@@ -38,7 +38,7 @@ pub struct ChunkInfo {
     pub chunk_size: u64,          // Chunk size
     pub vdev_id: u32,             // Virtual device id this chunk hosts. u32::MAX if chunk is free
     pub chunk_id: u32,            // ID for this chunk - unique for entire homestore
-    pub chunk_ordinal: u32,       // Chunk ordinal within the vdev on this pdev
+    pub chunk_creation_order: u32, // Creation order - sequential order in which chunks were created
     pub stream_id: u64,           // Stream ID this chunk belongs to (0 = unassigned/default)
     pub chunk_allocated: u8,      // Is chunk allocated or free (0x00 = free, 0x01 = allocated)
     pub checksum: u16,            // checksum of this chunk info
@@ -59,7 +59,7 @@ impl ChunkInfo {
             chunk_size: 0,
             vdev_id: 0,
             chunk_id: 0,
-            chunk_ordinal: 0,
+            chunk_creation_order: 0,
             stream_id: 0,  // 0 = unassigned/default
             chunk_allocated: 0x00,
             checksum: 0,
@@ -209,6 +209,18 @@ impl Chunk {
     pub fn info(&self) -> &ChunkInfo {
         &self.chunk_info
     }
+    
+    /// Update chunk info in-place (used during reactivation from pool)
+    /// 
+    /// SAFETY: This is safe because:
+    /// 1. Called only during reactivation when chunk is not in active use
+    /// 2. Protected by VirtualDev's chunk_mgmt_mutex
+    pub(crate) fn update_info(&self, new_info: ChunkInfo) {
+        unsafe {
+            let info_ptr = &self.chunk_info as *const ChunkInfo as *mut ChunkInfo;
+            *info_ptr = new_info;
+        }
+    }
 
     pub fn slot_number(&self) -> u32 {
         self.chunk_slot
@@ -216,6 +228,14 @@ impl Chunk {
 
     pub fn chunk_id(&self) -> u32 {
         self.chunk_info.chunk_id
+    }
+
+    /// Get creation order of this chunk
+    /// 
+    /// Creation order represents the sequential order in which chunks were created.
+    /// This is used to maintain logical ordering of chunks within a VirtualDev.
+    pub fn creation_order(&self) -> u32 {
+        self.chunk_info.chunk_creation_order
     }
 
     pub fn to_string(&self) -> String {

@@ -62,9 +62,18 @@ impl HsSuperBlk {
         FirstBlock::IO_FB_SIZE as u64
     }
 
-    /// VDev super block size (total area for all vdev_info structs)
-    pub fn vdev_super_block_size() -> u64 {
-        (Self::MAX_VDEVS_IN_SYSTEM as u64) * (VDevInfo::SIZE as u64)
+    /// VDev slot bitmap size (tracks which VDev slots are active)
+    pub const fn vdev_slot_bitmap_size() -> u64 {
+        // Bitmap to track MAX_VDEVS_IN_SYSTEM slots
+        // Each bit represents one VDev slot
+        // Add 4KB headroom for bitmap serialized header
+        let bytes = ((Self::MAX_VDEVS_IN_SYSTEM as u64 + 7) / 8) + 4096;
+        ((bytes + 4095) / 4096) * 4096 // Round up to 4KB page boundary
+    }
+
+    /// VDev super block size (bitmap + all vdev_info structs)
+    pub const fn vdev_super_block_size() -> u64 {
+        Self::vdev_slot_bitmap_size() + (Self::MAX_VDEVS_IN_SYSTEM as u64) * (VDevInfo::SIZE as u64)
     }
 
     /// Chunk super block size (chunk bitmap + all chunk_info structs)
@@ -90,13 +99,23 @@ impl HsSuperBlk {
         Self::first_block_size() + Self::vdev_super_block_size() + Self::chunk_super_block_size(dinfo)
     }
 
-    /// VDev super block offset
-    pub fn vdev_sb_offset() -> u64 {
+    /// VDev slot bitmap offset (immediately after first block)
+    pub const fn vdev_slot_bitmap_offset() -> u64 {
         Self::first_block_offset() + Self::first_block_size()
     }
 
+    /// VDev info array offset (after bitmap)
+    pub const fn vdev_info_array_offset() -> u64 {
+        Self::vdev_slot_bitmap_offset() + Self::vdev_slot_bitmap_size()
+    }
+
+    /// VDev super block offset (for backward compatibility - same as bitmap offset)
+    pub const fn vdev_sb_offset() -> u64 {
+        Self::vdev_slot_bitmap_offset()
+    }
+
     /// Chunk super block offset
-    pub fn chunk_sb_offset() -> u64 {
+    pub const fn chunk_sb_offset() -> u64 {
         Self::vdev_sb_offset() + Self::vdev_super_block_size()
     }
 
@@ -358,11 +377,11 @@ const _: () = assert!(std::mem::size_of::<FirstBlock>() <= FirstBlock::ATOMIC_FB
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct VDevInfo {
-    pub vdev_size: u64,                  // 0: Size of the vdev
+    pub vdev_size: u64,                  // 0: Size of the vdev (RUNTIME: recomputed from ChunkInfo on recovery)
     pub vdev_id: u32,                    // 8: Id for this vdev (unique per homestore instance)
     pub num_mirrors: u32,                // 12: Total number of mirrors
     pub blk_size: u32,                   // 16: IO block size for this vdev
-    pub num_primary_chunks: u32,         // 20: Number of primary chunks
+    pub num_primary_chunks: u32,         // 20: Number of primary chunks (RUNTIME: recomputed from ChunkInfo on recovery)
     pub chunk_size: u32,                 // 24: Chunk size used in vdev (NOTE: u32, not u64!)
     pub size_type: u8,                   // 28: Whether its a static or dynamic type
     pub slot_allocated: u8,              // 29: Is this current slot allocated
@@ -471,7 +490,7 @@ impl VDevInfo {
 
     /// Get the offset in super block for this vdev_info
     pub fn vdev_sb_offset(vdev_id: u32) -> u64 {
-        HsSuperBlk::vdev_sb_offset() + (vdev_id as u64) * (Self::SIZE as u64)
+        HsSuperBlk::vdev_info_array_offset() + (vdev_id as u64) * (Self::SIZE as u64)
     }
 }
 

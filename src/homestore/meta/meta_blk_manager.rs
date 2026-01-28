@@ -111,8 +111,11 @@ impl MetaBlkManager {
         };
         
         // Create meta vdev and format it. We need formatting because we rely on zeros during recovery.
-        // Note: Block allocators are automatically constructed during VirtualDev::create()
         let vdev = crate::common::managers::device_mgr().create_vdev(vdev_params).await?;
+        
+        // Initialize block allocators (must be called explicitly after create)
+        vdev.init_blk_allocator(None)?;
+        
         vdev.format().await?;
         
         // Calculate size needed for all client info slots and round up to 512 byte boundary

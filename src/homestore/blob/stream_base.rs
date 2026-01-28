@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 
-use crate::homestore::device::virtual_dev::VirtualDev;
-use crate::homestore::meta::meta_blk::MetaBlk;
+use crate::device::virtual_dev::VirtualDev;
+use crate::meta::meta_blk::MetaBlk;
 
 // Import StreamMetadata from new_blob_dev
 use super::new_blob_dev::StreamMetadata;
@@ -111,7 +111,7 @@ impl ChunkPool {
 /// StreamBase - Common chunk management for all stream types
 ///
 /// Responsibilities:
-/// - Manages ordered list of chunks for a stream
+/// - Manages ordered list of StreamChunks (chunk + metadata as one unit)
 /// - Owns its own ChunkPool for chunk reuse (not shared with other streams)
 /// - Expands stream by allocating/reusing chunks
 /// - Provides RCU-based chunk list updates
@@ -126,20 +126,18 @@ pub struct StreamBase {
     /// Stream metadata
     pub metadata: StreamMetadata,
     
-    /// Ordered list of chunk IDs (RCU)
-    chunks: ArcSwap<Vec<u32>>,
+    /// Ordered list of StreamChunks (chunk + metablk as one unit) (RCU)
+    chunks: ArcSwap<Vec<StreamChunk>>,
     
     /// Block size
     block_size: u32,
     
     /// Stream-level metadata block
     stream_mblk: MetaBlk,
-    
-    /// Per-chunk metadata blocks (empty for AppendOnlyStream)
-    chunk_metablks: parking_lot::RwLock<Vec<MetaBlk>>,
 }
 
 impl StreamBase {
+    /// Create new StreamBase with empty chunk list
     pub fn new(
         vdev: Arc<VirtualDev>,
         metadata: StreamMetadata,
@@ -154,22 +152,53 @@ impl StreamBase {
             stream_id: metadata.stream_id,
             vdev,
             chunk_pool,
-            chunks: ArcSwap::from_pointee(metadata.chunk_list.clone()),
+            chunks: ArcSwap::from_pointee(Vec::new()),
             block_size,
             metadata,
             stream_mblk,
-            chunk_metablks: parking_lot::RwLock::new(Vec::new()),
         }
+    }
+    
+    /// Load StreamBase with existing chunks and their metadata
+    pub fn load(
+        vdev: Arc<VirtualDev>,
+        metadata: StreamMetadata,
+        stream_mblk: MetaBlk,
+        chunk_metablks: Vec<MetaBlk>,
+    ) -> io::Result<Self> {
+        let block_size = vdev.block_size();
+        let chunk_pool = ChunkPool::new(vdev.clone(), metadata.max_chunks_in_pool);
+        
+        // Build StreamChunks by pairing chunks with their metadata
+        let mut stream_chunks = Vec::new();
+        for (idx, &chunk_id) in metadata.chunk_list.iter().enumerate() {
+            let base_chunk = vdev.get_chunk(chunk_id)
+                .ok_or_else(|| io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Chunk {} not found in VDev", chunk_id)
+                ))?;
+            
+            // For AppendOnlyStream, chunk_metablks is empty (None for all)
+            // For BlkStream, chunk_metablks[idx] corresponds to chunk_list[idx]
+            let chunk_meta_blk = chunk_metablks.get(idx).cloned();
+            
+            stream_chunks.push(StreamChunk::new(base_chunk, chunk_meta_blk));
+        }
+        
+        Ok(Self {
+            stream_id: metadata.stream_id,
+            vdev,
+            chunk_pool,
+            chunks: ArcSwap::from_pointee(stream_chunks),
+            block_size,
+            metadata,
+            stream_mblk,
+        })
     }
     
     /// Get reference to stream metablk
     pub fn stream_mblk(&self) -> &MetaBlk {
         &self.stream_mblk
-    }
-    
-    /// Add a chunk metablk (for BlkStream)
-    pub fn add_chunk_metablk(&self, chunk_metablk: MetaBlk) {
-        self.chunk_metablks.write().push(chunk_metablk);
     }
     
     /// Get stream ID
@@ -178,15 +207,29 @@ impl StreamBase {
     }
     
     /// Get current chunks
-    pub fn chunks(&self) -> arc_swap::Guard<Arc<Vec<u32>>> {
+    pub fn chunks(&self) -> arc_swap::Guard<Arc<Vec<StreamChunk>>> {
         self.chunks.load()
+    }
+    
+    /// Get chunk IDs (for metadata serialization)
+    pub fn get_chunk_ids(&self) -> Vec<u32> {
+        self.chunks.load().iter().map(|sc| sc.chunk_id()).collect()
     }
     
     /// Ensure chunk exists (try pool first, then allocate)
     /// 
     /// Note: Metadata persistence happens during flush. If crash occurs between
     /// chunk allocation and metadata write, orphaned chunks are deleted on next boot.
-    pub async fn ensure_chunk_exists(&self, chunk_idx: usize) -> io::Result<()> {
+    /// 
+    /// chunk_meta_blk_fn: Optional function to create per-chunk metadata (for BlkStream)
+    pub async fn ensure_chunk_exists<F>(
+        &self,
+        chunk_idx: usize,
+        chunk_meta_blk_fn: Option<F>,
+    ) -> io::Result<()>
+    where
+        F: Fn(u32) -> Option<MetaBlk>,
+    {
         loop {
             let current_chunks = self.chunks.load();
             if chunk_idx < current_chunks.len() {
@@ -197,18 +240,26 @@ impl StreamBase {
             
             while new_chunks.len() <= chunk_idx {
                 // Try to get from pool first
-                let chunk_id = if let Some(pooled_chunk) = self.chunk_pool.try_get_chunk(self.metadata.chunk_size) {
-                    pooled_chunk
+                let chunk = if let Some(pooled_chunk_id) = self.chunk_pool.try_get_chunk(self.metadata.chunk_size) {
+                    self.vdev.get_chunk(pooled_chunk_id)
+                        .ok_or_else(|| io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("Pooled chunk {} not found", pooled_chunk_id)
+                        ))?
                 } else {
                     // Allocate new chunk using singleton device_mgr
                     let device_mgr = crate::homestore::common::managers::device_mgr();
-                    let chunk = device_mgr
+                    device_mgr
                         .expand_vdev(&self.vdev, self.stream_id, self.metadata.chunk_size)
-                        .await?;
-                    chunk.chunk_id()
+                        .await?
                 };
                 
-                new_chunks.push(chunk_id);
+                let chunk_id = chunk.chunk_id();
+                
+                // Create per-chunk metadata if provided (for BlkStream)
+                let chunk_meta_blk = chunk_meta_blk_fn.as_ref().and_then(|f| f(chunk_id));
+                
+                new_chunks.push(StreamChunk::new(chunk, chunk_meta_blk));
             }
             
             match self.chunks.compare_and_swap(&current_chunks, Arc::new(new_chunks)) {
@@ -222,7 +273,8 @@ impl StreamBase {
     pub fn return_all_chunks_to_pool(&self) {
         let chunks = self.chunks.load();
         if !chunks.is_empty() {
-            let _ = self.chunk_pool.return_chunks(self.metadata.chunk_size, chunks.to_vec());
+            let chunk_ids: Vec<u32> = chunks.iter().map(|sc| sc.chunk_id()).collect();
+            let _ = self.chunk_pool.return_chunks(self.metadata.chunk_size, chunk_ids);
         }
     }
     
@@ -235,8 +287,11 @@ impl StreamBase {
         }
         
         // Return chunks [0..chunk_idx) to pool
-        let chunks_to_return = current_chunks[..chunk_idx].to_vec();
-        let _ = self.chunk_pool.return_chunks(self.metadata.chunk_size, chunks_to_return);
+        let chunk_ids: Vec<u32> = current_chunks[..chunk_idx]
+            .iter()
+            .map(|sc| sc.chunk_id())
+            .collect();
+        let _ = self.chunk_pool.return_chunks(self.metadata.chunk_size, chunk_ids);
         
         // Update chunks list (remove freed chunks)
         let new_chunks = current_chunks[chunk_idx..].to_vec();
@@ -247,7 +302,7 @@ impl StreamBase {
     /// 
     /// Handles complete cleanup:
     /// 1. Deletes stream metadata
-    /// 2. Deletes chunk metadata (if any)
+    /// 2. Deletes chunk metadata (from StreamChunks)
     /// 3. Removes all chunks from VDev
     pub async fn destroy(
         &self,
@@ -256,16 +311,16 @@ impl StreamBase {
         // 1. Delete stream metadata (remove_meta_blk already calls free)
         meta_client.remove_meta_blk(&self.stream_mblk).await?;
         
-        // 2. Delete per-chunk metadata blocks (remove_meta_blk already calls free)
-        let chunk_metablks = self.chunk_metablks.read().clone();
-        for chunk_metablk in chunk_metablks {
-            meta_client.remove_meta_blk(&chunk_metablk).await?;
-        }
-        
-        // 3. Remove all chunks from VDev
-        let chunk_ids = self.chunks.load();
-        for chunk_id in chunk_ids.iter() {
-            self.vdev.remove_chunk(*chunk_id)?;
+        // 2. Delete per-chunk metadata blocks and remove chunks from VDev
+        let stream_chunks = self.chunks.load();
+        for stream_chunk in stream_chunks.iter() {
+            // Delete chunk metadata if it exists
+            if let Some(ref chunk_metablk) = stream_chunk.chunk_meta_blk {
+                meta_client.remove_meta_blk(chunk_metablk).await?;
+            }
+            
+            // Remove chunk from VDev
+            self.vdev.remove_chunk(stream_chunk.chunk_id())?;
         }
         
         Ok(())

@@ -22,16 +22,18 @@
 //! operations using tokio_uring for high-performance async I/O, and
 //! crash-consistent checkpointing.
 
-// Temporarily disable device and checkpoint modules for isolated blkalloc
-// testing pub mod device;
-// pub mod checkpoint;
+pub mod device;
+pub mod checkpoint;
 pub mod blkalloc;
-pub mod common; // needed for blkalloc tests
+pub mod common;
+pub mod meta;
+pub mod blob;
+pub mod store;  // New: Specialized VirtualDev implementations
 
-// pub use device::*;
-// pub use checkpoint::*;
-// meta module temporarily disabled for isolated blkalloc testing
-// pub mod meta;
-// pub use meta::*;
+pub use device::*;
+pub use checkpoint::*;
+pub use meta::*;
 pub use blkalloc::*;
-pub use common::*; // re-export common types for tests
+pub use common::*;
+pub use blob::*;
+pub use store::*;

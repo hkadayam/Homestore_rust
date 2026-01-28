@@ -27,9 +27,9 @@ use std::sync::Arc;
 use std::collections::HashMap;
 use parking_lot::RwLock;
 
-use crate::homestore::meta::meta_client::MetaClient;
-use crate::homestore::meta::meta_blk::MetaBlk;
-use crate::homestore::device::VDevParameters;
+use crate::meta::meta_client::MetaClient;
+use crate::meta::meta_blk::MetaBlk;
+use crate::device::VDevParameters;
 
 use super::new_blob_dev::BlobDevice;
 

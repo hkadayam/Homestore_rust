@@ -15,6 +15,7 @@
 
 pub mod device_metadata;
 pub mod chunk;
+pub mod chunk_pool;
 pub mod chunk_selector;
 pub mod physical_dev;
 pub mod virtual_dev;
@@ -25,6 +26,7 @@ mod tests;
 
 pub use device_metadata::*;
 pub use chunk::*;
+pub use chunk_pool::*;
 pub use chunk_selector::*;
 pub use physical_dev::*;
 pub use virtual_dev::*;

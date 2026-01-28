@@ -24,6 +24,7 @@ use iomgr::IOBuffer;
 
 use super::{
     chunk::Chunk, 
+    chunk_pool::ChunkPool,
     chunk_selector::{ChunkSelector, ChunkSelectorType, RoundRobinChunkSelector, MostAvailableSpaceSelector, RandomChunkSelector, OnlyOneChunkSelector},
     device_metadata::*, 
     physical_dev::PhysicalDev
@@ -42,14 +43,23 @@ struct VDevMutableState {
     /// Physical devices this vdev uses
     pdevs: HashSet<u32>,
     
-    /// All chunks belonging to this vdev (indexed by chunk_id)
+    /// All chunks indexed by chunk_id (for fast O(1) I/O operations)
+    /// Hot path: write/read/free need fast lookup by chunk_id from BlkId
     all_chunks: HashMap<u32, Arc<Chunk>>,
     
-    /// Stream ID to chunks mapping (only populated for dynamic vdevs with streams)
-    stream_chunks: HashMap<u64, Vec<u32>>,
+    /// All chunks sorted by creation_order (for sequential access)
+    /// Cold path: append log needs nth chunk in creation order
+    /// Maintained: rebuilt whenever chunks are added/removed
+    chunks_by_creation_order: Vec<Arc<Chunk>>,
     
-    /// Total number of chunks
+    /// Total number of chunks (cached for convenience)
     total_chunk_num: u64,
+    
+    /// Next creation_order to assign (monotonically increasing, even across shrink/expand)
+    /// During load: set to max(all chunk creation_orders) + 1
+    /// During expand: used for new chunks and incremented
+    /// Represents the order in which chunks were created
+    next_creation_order: u32,
 }
 
 /// Virtual Device - Provides RAID-like striping across multiple physical devices
@@ -60,9 +70,10 @@ pub struct VirtualDev {
     /// Name of the virtual device
     name: String,
     
-    /// Mutex for serializing concurrent expand() calls only
+    /// Mutex for serializing all chunk management operations (expand, remove_chunk, on_chunk_found, destroy)
     /// Does NOT protect reads - RCU provides lock-free reads
-    expand_mutex: Mutex<()>,
+    /// This prevents lost updates when multiple threads modify mutable_state concurrently
+    chunk_mgmt_mutex: Mutex<()>,
     
     /// Mutable state using RCU pattern (arc-swap)
     /// Reads: ~1-2ns (atomic load), Writes: clone + atomic swap
@@ -97,22 +108,33 @@ pub struct VirtualDev {
 
     /// Use slab allocator (immutable)
     use_slab_allocator: bool,
+    
+    /// Chunk size for incremental expansion (immutable)
+    /// Used by expand() for dynamic VDevs
+    incremental_chunk_size: u64,
+    
+    /// Optional chunk pool for efficient chunk reuse (if enable_chunk_pooling=true)
+    /// None if chunk pooling is disabled
+    chunk_pool: Option<Mutex<ChunkPool>>,
 }
 
 /// Virtual device parameters for creation
 #[derive(Debug, Clone)]
 pub struct VDevParameters {
-    pub vdev_name: String,
-    pub vdev_size: u64,
-    pub num_chunks: u32,
-    pub chunk_size: u64,
-    pub blk_size: u32,
-    pub dev_type: HSDevType,
-    pub num_mirrors: u32,
-    pub alloc_type: BlkAllocatorType,
-    pub chunk_sel_type: ChunkSelectorType,
-    pub multi_pdev_opts: MultiPDevOpts,
-    pub size_type: VDevSizeType,
+    pub vdev_name: String, // Name of the vdev, automa
+    pub vdev_size: u64, // Size of the vdev, can be 0 if so calculated from num_chunks and chunk_size
+    pub num_chunks: u32, // Number of chunks to allocate, can be 0 if so calculated from vdev_size and chunk_size
+    pub chunk_size: u64, // Size of each chunk, initially while created. Can be 0, if so expanded later
+    pub incremental_chunk_size: u64, // Chunk size for incremental expansion (used by expand()). Only for dynamic VDevs
+    pub size_type: VDevSizeType, // Static or dynamic VDev
+    pub blk_size: u32, // Block size to use for IO and allocation for this Vdev
+    pub dev_type: HSDevType, // Type of the physical device to use for this Vdev
+    pub multi_pdev_opts: MultiPDevOpts, // Multi-pdev choice strategy for this Vdev
+    pub num_mirrors: u32, // Number of mirrors to use for this Vdev, currently not supported
+    pub alloc_type: BlkAllocatorType, // Type of the block allocator to alloc blks for this Vdev
+    pub chunk_sel_type: ChunkSelectorType, // Type decides which chunk to use for allocation
+    pub enable_chunk_pooling: bool, // Enable chunk pooling for efficient reuse, when true, shrunk chunks are kept 
+                                    // in a pool and reused by expand() for future allocations. Only for dynamic VDevs
 }
 
 /// Multi-physical device options
@@ -170,15 +192,17 @@ impl BlkAllocatorType {
 
 impl VirtualDev {
     /// Create a new VirtualDev with chunks allocated across physical devices
-    pub async fn create<F>(
+    /// Create a new VirtualDev
+    /// 
+    /// # Arguments
+    /// * `vparam` - VDev parameters
+    /// * `vdev_id` - Pre-allocated VDev ID (from DeviceManager)
+    /// * `pdevs` - Physical devices to use
+    pub async fn create(
         mut vparam: VDevParameters,
         vdev_id: u32,
         pdevs: &[Arc<PhysicalDev>],
-        mut allocate_chunk_id: F,
-    ) -> io::Result<Self>
-    where
-        F: FnMut() -> Option<u32>,
-    {
+    ) -> io::Result<Self> {
         // Validate we have physical devices
         if pdevs.is_empty() {
             return Err(io::Error::new(
@@ -238,13 +262,20 @@ impl VirtualDev {
                 allocator_type: BlkAllocatorType::from_u8(vdev_info.alloc_type),
                 chunk_selector_type: ChunkSelectorType::from_u8(vdev_info.chunk_sel_type),
                 use_slab_allocator: vdev_info.use_slab_allocator != 0,
-                expand_mutex: Mutex::new(()),
+                incremental_chunk_size: vparam.incremental_chunk_size,
+                chunk_pool: if vparam.enable_chunk_pooling {
+                    Some(Mutex::new(ChunkPool::new()))
+                } else {
+                    None
+                },
+                chunk_mgmt_mutex: Mutex::new(()),
                 mutable_state: ArcSwap::from_pointee(VDevMutableState {
                     vdev_info,
                     pdevs: HashSet::new(),
                     all_chunks: HashMap::new(),
-                    stream_chunks: HashMap::new(),
+                    chunks_by_creation_order: Vec::new(),
                     total_chunk_num: 0,
+                    next_creation_order: 0,
                 }),
                 chunk_selector: super::chunk_selector::ChunkSelector::new(vparam.size_type),
             });
@@ -294,13 +325,20 @@ impl VirtualDev {
             allocator_type: BlkAllocatorType::from_u8(vdev_info.alloc_type),
             chunk_selector_type: ChunkSelectorType::from_u8(vdev_info.chunk_sel_type),
             use_slab_allocator: vdev_info.use_slab_allocator != 0,
-            expand_mutex: Mutex::new(()),
+            incremental_chunk_size: vparam.incremental_chunk_size,
+            chunk_pool: if vparam.enable_chunk_pooling {
+                Some(Mutex::new(ChunkPool::new()))
+            } else {
+                None
+            },
+            chunk_mgmt_mutex: Mutex::new(()),
             mutable_state: ArcSwap::from_pointee(VDevMutableState {
                 vdev_info,
                 pdevs: HashSet::new(),
                 all_chunks: HashMap::new(),
-                stream_chunks: HashMap::new(),
+                chunks_by_creation_order: Vec::new(),
                 total_chunk_num: 0,
+                next_creation_order: 0,  // Will be updated as chunks are added
             }),
             chunk_selector: super::chunk_selector::ChunkSelector::new(vparam.size_type),
         };
@@ -332,21 +370,18 @@ impl VirtualDev {
             println!("{} chunks created on pdev {} for vdev {}, pdev data size is {}",
                 total_chunk_num_in_pdev, pdev_arc.get_devname(), vparam.vdev_name, pdev_data_size);
 
-            // Allocate chunk IDs
-            let mut chunk_ids = Vec::new();
-            for _ in 0..total_chunk_num_in_pdev {
-                match allocate_chunk_id() {
-                    Some(id) => chunk_ids.push(id),
-                    None => {
-                        return Err(io::Error::new(io::ErrorKind::OutOfMemory, 
-                            "System has no room for additional chunks"))
-                    }
-                }
-            }
-
-            let chunks: Vec<Arc<Chunk>> = pdev_arc.create_chunks(&chunk_ids, vdev_id, vparam.chunk_size, /*stream_id=*/0).await?;
+            // Create chunks on physical device (PhysicalDev allocates chunk IDs using formula)
+            // start_ordinal = 0 for initial chunks
+            let chunks: Vec<Arc<Chunk>> = pdev_arc.create_chunks(
+                vdev_id,
+                total_chunk_num_in_pdev,
+                vparam.chunk_size,
+                /*start_ordinal=*/0
+            ).await?;
+            
+            // Add chunks to VDev state
             for chunk in chunks.into_iter() {
-                vdev.add_chunk(chunk)?;
+                vdev.on_chunk_found(chunk)?;
             }
 
             total_created_chunks += total_chunk_num_in_pdev;
@@ -364,21 +399,12 @@ impl VirtualDev {
             vdev.construct_blk_allocator(chunk, None)?;
         }
 
-        // Write vdev_info to super block on all pdevs
-        // VDevInfo is #[repr(C, packed)] so we can safely cast to bytes
-        let vinfo_bytes = unsafe {
-            std::slice::from_raw_parts(
-                &vdev.vdev_info as *const VDevInfo as *const u8,
-                std::mem::size_of::<VDevInfo>(),
-            )
-        };
-        let mut vinfo_buf = IOBuffer::new(VDevInfo::SIZE);
-        vinfo_buf.as_mut_slice()[..VDevInfo::SIZE].copy_from_slice(vinfo_bytes);
-
-        let vdev_offset = HsSuperBlk::vdev_sb_offset() + (vdev_id as u64) * (VDevInfo::SIZE as u64);
-        for pdev_arc in selected_pdevs.iter() {
-            pdev_arc.write_super_block(&vinfo_buf, vdev_offset).await?;
-        }
+        // Write vdev_info to super block on ALL pdevs (system-wide metadata)
+        // NOTE: vdev_size and num_primary_chunks are "best effort" hints
+        //       On recovery, these will be recomputed from ChunkInfo (source of truth)
+        //       This makes VDev creation crash-safe: even if this write fails,
+        //       orphan detection will clean up chunks that have no corresponding VDev.
+        vdev.write_vdev_info().await?;
 
         println!("Virtual Dev={} of size={} successfully created", vparam.vdev_name, vparam.vdev_size);
         Ok(vdev)
@@ -402,6 +428,11 @@ impl VirtualDev {
             _ => MultiPDevOpts::SingleFirstPDev,
         };
         
+        // For dynamic VDevs, use chunk_size as incremental size and enable pooling
+        // For static VDevs, these fields are unused but still need to be initialized
+        let incremental_chunk_size = vdev_info.chunk_size as u64;
+        let enable_pooling = size_type == VDevSizeType::Dynamic;
+        
         Self {
             name: vdev_info.get_name(),
             vdev_id: vdev_info.vdev_id,
@@ -412,13 +443,20 @@ impl VirtualDev {
             allocator_type: BlkAllocatorType::from_u8(vdev_info.alloc_type),
             chunk_selector_type: ChunkSelectorType::from_u8(vdev_info.chunk_sel_type),
             use_slab_allocator: vdev_info.use_slab_allocator != 0,
-            expand_mutex: Mutex::new(()),
+            incremental_chunk_size,
+            chunk_pool: if enable_pooling {
+                Some(Mutex::new(ChunkPool::new()))
+            } else {
+                None
+            },
+            chunk_mgmt_mutex: Mutex::new(()),
             mutable_state: ArcSwap::from_pointee(VDevMutableState {
                 vdev_info,
                 pdevs: HashSet::new(),
                 all_chunks: HashMap::new(),
-                stream_chunks: HashMap::new(),
+                chunks_by_creation_order: Vec::new(),
                 total_chunk_num: 0,
+                next_creation_order: 0,  // Will be updated to max(chunk creation_orders) + 1 as chunks are loaded
             }),
             chunk_selector: super::chunk_selector::ChunkSelector::new(size_type),
         }
@@ -476,15 +514,23 @@ impl VirtualDev {
     /// * `chunk_size` - Size of chunk to allocate
     /// * `pdevs` - Physical devices to allocate from
     /// * `allocate_chunk_id` - Function to allocate next chunk ID
+    /// Expand VDev with a new chunk
+    /// 
+    /// PhysicalDev will allocate the chunk_id using the formula.
+    /// The chunk will be assigned the next creation_order (monotonically increasing).
+    /// 
+    /// # Arguments
+    /// * `chunk_size` - Size of chunk to allocate
+    /// * `pdevs` - Physical devices to allocate from
+    /// 
+    /// # Returns
+    /// The newly created chunk
     pub async fn expand(
         &self,
-        stream_id: u64,
         chunk_size: u64,
-        pdevs: &[Arc<PhysicalDev>],
-        mut allocate_chunk_id: impl FnMut() -> Option<u32>,
     ) -> io::Result<Arc<Chunk>> {
-        // Serialize concurrent expand() calls
-        let _guard = self.expand_mutex.lock().unwrap();
+        // Serialize all chunk management operations to prevent lost updates
+        let _guard = self.chunk_mgmt_mutex.lock().unwrap();
         
         // RCU Step 1: Load current state (atomic pointer load - fast!)
         let old_state = self.mutable_state.load_full();
@@ -494,92 +540,152 @@ impl VirtualDev {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "Cannot expand static vdev"));
         }
         
-        if stream_id == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                "stream_id cannot be 0 (reserved for unassigned chunks)"));
+        // === OPTIMIZATION: Check chunk pool first (if enabled) ===
+        if let Some(ref pool) = self.chunk_pool {
+            if let Some(chunk) = pool.lock().unwrap().try_get_chunk(chunk_size) {
+                println!("Reusing pooled chunk {} (size={}) with new creation_order={}", 
+                chunk.chunk_id(), chunk_size, old_state.next_creation_order);
+                
+                // Reactivate chunk with new creation_order (updates in-place)
+                chunk.physical_dev().reactivate_chunk(&chunk, old_state.next_creation_order).await?;
+                
+                // Add chunk to VDev state via on_chunk_found()
+                // Upper layer must call init_blk_allocator() after expand()
+                self.on_chunk_found(chunk.clone())?;
+                
+                println!("VirtualDev '{}': Reused pooled chunk_id={}", self.name, chunk.chunk_id());
+                return Ok(chunk);
+            }
         }
         
-        // Allocate chunk ID
-        let chunk_id = allocate_chunk_id().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::OutOfMemory, "System has no room for additional chunks")
-        })?;
+        // === No pooled chunk available, create new ===
+        // Get pdevs from DeviceManager (cached field - no atomic load!)
+        let device_mgr = crate::common::managers::device_mgr();
+        let pdevs = device_mgr.get_pdevs_by_dev_type(self.hs_dev_type);
+        if pdevs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("No physical devices of type {:?} available", self.hs_dev_type)));
+        }
         
         // Pick physical device using multi_pdev_opts strategy (cached field - no atomic load!)
-        let selected_pdevs = Self::pick_pdevs(pdevs, self.multi_pdev_choice)?;
+        let selected_pdevs = Self::pick_pdevs(&pdevs, self.multi_pdev_choice)?;
         let pdev = selected_pdevs.get(0).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "No physical devices available")
         })?;
         
         // RCU Step 2: Create chunk (async operation, no state held)
+        // PhysicalDev allocates chunk_id using formula: chunk_id = (pdev_id + 1) * slot_number
+        // Use next_creation_order from state (monotonically increasing - represents creation order)
+        let num_chunks_to_create = 1u32;  // Currently expand creates 1 chunk at a time
         let chunks = pdev.create_chunks(
-            &[chunk_id], 
             self.vdev_id,  // Use cached field - no atomic load!
+            num_chunks_to_create,
             chunk_size,
-            stream_id,
+            old_state.next_creation_order,  // Use monotonically increasing creation_order
         ).await?;
         
         let chunk = chunks.into_iter().next().ok_or_else(|| {
             io::Error::new(io::ErrorKind::Other, "Failed to create chunk")
         })?;
         
-        // Construct block allocator for the new chunk
-        self.construct_blk_allocator(&chunk, None)?;
+        // Add chunk to VDev state via on_chunk_found() - single source of truth for state management
+        // Upper layer must call init_blk_allocator() after expand()
+        self.on_chunk_found(chunk.clone())?;
         
-        // RCU Step 3: Clone old state and modify
-        let mut new_state = (*old_state).clone();
-        
-        // Add chunk to state
-        let pdev_id = chunk.info().vdev_id;
-        new_state.pdevs.insert(pdev_id);
-        new_state.all_chunks.insert(chunk_id, chunk.clone());
-        new_state.total_chunk_num += 1;
-        
-        // Update stream_chunks mapping
-        new_state.stream_chunks
-            .entry(stream_id)
-            .or_insert_with(Vec::new)
-            .push(chunk_id);
-        
-        // Update VDevInfo
-        new_state.vdev_info.num_primary_chunks += 1;
-        new_state.vdev_info.vdev_size += chunk_size;
-        
-        // Update chunk selector
-        let chunks_vec: Vec<Arc<Chunk>> = new_state.all_chunks.values().cloned().collect();
-        let selector: Box<dyn super::chunk_selector::ChunkSelectorInner> = if chunks_vec.len() == 1 {
-            Box::new(OnlyOneChunkSelector::new(chunks_vec))
-        } else {
-            match self.chunk_selector_type {
-                ChunkSelectorType::RoundRobin => Box::new(RoundRobinChunkSelector::new(chunks_vec)),
-                ChunkSelectorType::Random => Box::new(RandomChunkSelector::new(chunks_vec)),
-                ChunkSelectorType::MostAvailableSpace => Box::new(MostAvailableSpaceSelector::new(chunks_vec)),
-                ChunkSelectorType::OnlyOne => Box::new(OnlyOneChunkSelector::new(chunks_vec)),
-                ChunkSelectorType::Custom => Box::new(MostAvailableSpaceSelector::new(chunks_vec)),
-            }
-        };
-        self.chunk_selector.update(selector);
-        
-        // RCU Step 4: Atomic swap (one atomic operation!)
-        // RCU Step 4: Atomic swap (one atomic operation!)
-        let new_vdev_size = new_state.vdev_info.vdev_size;
-        self.mutable_state.store(Arc::new(new_state));
-        
-        println!("VirtualDev '{}': Expanded with chunk {} (size={}) for stream {} (new vdev_size={})", 
-                 self.name, chunk_id, chunk_size, stream_id, new_vdev_size);
+        println!("VirtualDev '{}': Expanded with new chunk_id={}, size={}", 
+                 self.name, chunk.chunk_id(), chunk_size);
         
         Ok(chunk)
     }
     
-    /// Get chunks for a specific stream
-    pub fn get_stream_chunks(&self, stream_id: u64) -> Option<Vec<u32>> {
-        self.mutable_state.load().stream_chunks.get(&stream_id).cloned()
+    /// Shrink VirtualDev by removing a chunk
+    /// 
+    /// If chunk pooling is enabled, the chunk is deactivated and added to the pool for reuse.
+    /// If pooling is disabled, the chunk is permanently removed from the physical device.
+    /// 
+    /// In both cases, the chunk is removed from VDev's all_chunks map.
+    /// 
+    /// # Arguments
+    /// * `chunk_id` - ID of chunk to shrink
+    /// 
+    /// # Returns
+    /// Ok(()) if successful, or error if:
+    /// - Chunk not found
+    /// - Not a dynamic VDev
+    pub async fn shrink(&self, chunk_id: u32) -> io::Result<()> {
+        // Serialize all chunk management operations to prevent lost updates
+        let _guard = self.chunk_mgmt_mutex.lock().unwrap();
+        
+        // Check that this is a dynamic vdev
+        if self.size_type != VDevSizeType::Dynamic {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "Cannot shrink static vdev"));
+        }
+        
+        // Get the chunk
+        let state = self.mutable_state.load();
+        let chunk = state.all_chunks.get(&chunk_id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("Chunk {} not found", chunk_id)))?
+            .clone();
+               
+        // Remove from VDev state
+        drop(state);
+        let old_state = self.mutable_state.load_full();
+        let mut new_state = (*old_state).clone();
+        new_state.all_chunks.remove(&chunk_id);
+        new_state.total_chunk_num -= 1;
+        new_state.chunks_by_creation_order = new_state.all_chunks.values().cloned().collect();
+        new_state.chunks_by_creation_order.sort_by_key(|c| c.creation_order());
+        self.mutable_state.store(Arc::new(new_state));
+        
+        let pdev = chunk.physical_dev();
+        
+        // If pooling enabled: deactivate + add to pool
+        // Otherwise: directly remove from pdev
+        if let Some(ref pool) = self.chunk_pool {
+            pdev.deactivate_chunk(&chunk).await?;
+            pool.lock().unwrap().return_chunk(chunk.clone());
+            println!("Chunk {} deactivated and moved to pool", chunk_id);
+        } else {
+            pdev.remove_chunk(&chunk).await?;
+            println!("Chunk {} removed", chunk_id);
+        }
+        
+        Ok(())
     }
     
-    /// Get all streams and their chunks
-    pub fn get_all_stream_chunks(&self) -> HashMap<u64, Vec<u32>> {
-        self.mutable_state.load().stream_chunks.clone()
+    /// Get the Nth chunk (0-indexed), creating it if it doesn't exist
+    /// 
+    /// Returns (chunk, is_newly_created) where is_newly_created indicates if
+    /// the chunk was just expanded. If true, upper layer should call init_blk_allocator().
+    /// 
+    /// # Arguments
+    /// * `n` - Zero-based chunk index in creation order
+    /// 
+    /// # Returns
+    /// Ok((Arc<Chunk>, bool)) - chunk and whether it was newly created
+    pub async fn get_or_create_nth_chunk(&self, n: usize) -> io::Result<(Arc<Chunk>, bool)> {
+        // Check if chunk already exists
+        let state = self.mutable_state.load();
+        
+        if let Some(existing_chunk) = state.chunks_by_creation_order.get(n) {
+            return Ok((existing_chunk.clone(), false));
+        }
+        
+        let current_count = state.chunks_by_creation_order.len();
+        
+        if n != current_count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Cannot create chunk at position {} - current count is {}. Chunks must be created sequentially.", n, current_count)
+            ));
+        }
+        
+        drop(state);
+        let chunk = self.expand(self.incremental_chunk_size).await?;
+        Ok((chunk, true))
     }
-
+    
     /// Pick physical devices based on multi_pdev_opts
     /// Returns a new Vec containing the selected pdevs
     fn pick_pdevs(
@@ -802,43 +908,164 @@ impl VirtualDev {
     /// Add a chunk to this virtual device (without allocator)
     /// Note: In create() flow, allocators are automatically constructed after all chunks are added
     /// In load() flow, call load_blk_allocator() with recovery buffers after all chunks are added
-    pub fn add_chunk(&self, chunk: Arc<Chunk>) -> io::Result<()> {
+    /// Called during recovery when a chunk belonging to this VDev is found
+    /// 
+    /// This method is called by DeviceManager during load_vdevs() for each
+    /// chunk that belongs to this VDev. It updates the VDev's internal state.
+    pub fn on_chunk_found(&self, chunk: Arc<Chunk>) -> io::Result<()> {
+        // Serialize all chunk management operations to prevent lost updates
+        let _guard = self.chunk_mgmt_mutex.lock().unwrap();
+        
         let chunk_id = chunk.chunk_id();
-        let pdev_id = chunk.info().vdev_id;
-        let stream_id = chunk.info().stream_id;
+        let is_allocated = chunk.info().is_allocated();
         
-        // RCU Step 1: Load current state
-        let old_state = self.mutable_state.load_full();
-        
-        // RCU Step 2: Clone and modify
-        let mut new_state = (*old_state).clone();
-        
-        new_state.pdevs.insert(pdev_id);
-        new_state.all_chunks.insert(chunk_id, chunk);
-        new_state.total_chunk_num += 1;
-        
-        // Update stream_chunks mapping for non-zero stream_ids
-        if stream_id != 0 {
-            new_state.stream_chunks
-                .entry(stream_id)
-                .or_insert_with(Vec::new)
-                .push(chunk_id);
+        // Inactive chunks go to pool, NOT to all_chunks
+        if !is_allocated {
+            println!("Found inactive chunk {} during recovery, adding to pool", chunk_id);
+            
+            if let Some(ref pool) = self.chunk_pool {
+                pool.lock().unwrap().return_chunk(chunk);
+            }
+            
+            // Do NOT add to all_chunks - inactive chunks stay out
+            return Ok(());
         }
         
-        // RCU Step 3: Store new state
+        // Active chunk - add to VDev state
+        // Invariant: all_chunks contains ONLY active/allocated chunks
+        let old_state = self.mutable_state.load_full();
+        let mut new_state = (*old_state).clone();
+        
+        // Add chunk to HashMap (indexed by chunk_id for fast I/O lookup)
+        new_state.pdevs.insert(chunk.info().vdev_id);
+        new_state.all_chunks.insert(chunk_id, Arc::clone(&chunk));
+        new_state.total_chunk_num += 1;
+        
+        // Update next_creation_order to be max(current, chunk_creation_order + 1)
+        new_state.next_creation_order = new_state.next_creation_order.max(chunk.creation_order() + 1);
+        
+        // Rebuild sorted chunk list (by creation_order for sequential access)
+        new_state.chunks_by_creation_order = new_state.all_chunks.values().cloned().collect();
+        new_state.chunks_by_creation_order.sort_by_key(|c| c.creation_order());
+        
+        // SAFE: Protected by chunk_mgmt_mutex - no concurrent modifications possible
         self.mutable_state.store(Arc::new(new_state));
 
         Ok(())
     }
 
-    /// Attach block allocators to all chunks in this virtual device
-    /// This should be called when the upper layer virtual device is loaded
-    ///
+    /// Update runtime VDevInfo statistics from actual chunks (ChunkInfo as source of truth)
+    /// 
+    /// This should be called after recovery to compute accurate vdev_size and num_primary_chunks
+    /// from the actual chunks loaded, making ChunkInfo the single source of truth.
+    /// 
+    /// Fields updated (in-memory only, not persisted):
+    /// - vdev_size: Sum of all chunk sizes
+    /// - num_primary_chunks: Count of all chunks
+    pub fn adjust_vdev_info(&self) {
+        let state = self.mutable_state.load();
+        
+        let actual_size: u64 = state.all_chunks.values()
+            .map(|chunk| chunk.info().chunk_size as u64)
+            .sum();
+        
+        let actual_count = state.all_chunks.len() as u32;
+        
+        // Update VDevInfo in mutable_state (in-memory only)
+        // We need to do RCU update even though we're not persisting
+        drop(state);
+        
+        let old_state = self.mutable_state.load_full();
+        let mut new_state = (*old_state).clone();
+        new_state.vdev_info.vdev_size = actual_size;
+        new_state.vdev_info.num_primary_chunks = actual_count;
+        self.mutable_state.store(Arc::new(new_state));
+        
+        println!("Updated runtime stats for VDev '{}': size={}, num_chunks={}", 
+                 self.name, actual_size, actual_count);
+    }
+
+    /// Initialize block allocator(s)
+    /// 
+    /// Upper layer must call this explicitly after VDev creation or chunk expansion.
+    /// 
     /// # Arguments
-    /// * `buffer` - Optional IOBuffer containing persisted allocator state for recovery
-    ///              None for fresh format (creates new allocators)
+    /// * `chunk` - If Some(chunk), initialize only that chunk's allocator
+    ///             If None, initialize allocators for all chunks
+    /// 
+    /// # Returns
+    /// Ok(()) if successful
+    pub fn init_blk_allocator(&self, chunk: Option<Arc<Chunk>>) -> io::Result<()> {
+        match chunk {
+            Some(chunk) => {
+                // Initialize single chunk
+                self.construct_blk_allocator(&chunk, None)?;
+                Ok(())
+            }
+            None => {
+                // Initialize all chunks
+                let state = self.mutable_state.load();
+                for chunk in state.all_chunks.values() {
+                    self.construct_blk_allocator(chunk, None)?;
+                }
+                println!("Initialized block allocators for {} chunks", state.all_chunks.len());
+                Ok(())
+            }
+        }
+    }
+
+    /// Get the buffer guard for a chunk's block allocator (for checkpoint persistence)
+    /// 
+    /// For bitmap-based allocators, returns a guard that provides zero-copy access to
+    /// the underlying IOBuffer. Upper layer can call guard.buffer() to get &IOBuffer
+    /// for metablk.write().
+    /// 
+    /// The guard ensures the buffer remains valid during checkpoint flush.
+    /// 
+    /// # Arguments
+    /// * `chunk_id` - ID of chunk whose allocator buffer to get
+    /// 
+    /// # Returns
+    /// Ok(Some(BitmapBufferGuard)) for bitmap allocators, Ok(None) for others
+    pub async fn get_allocator_buffer(&self, chunk_id: u32) -> io::Result<Option<crate::blkalloc::bitmap_blk_allocator::BitmapBufferGuard<'_>>> {
+        use crate::blkalloc::{
+            bitmap_blk_allocator::BitmapBufferGuard,
+            varsize_blk_allocator::VarsizeBlkAllocator,
+        };
+        
+        let state = self.mutable_state.load();
+        let chunk = state.all_chunks.get(&chunk_id)
+            .ok_or_else(|| io::Error::new(
+                io::ErrorKind::NotFound, 
+                format!("Chunk {} not found", chunk_id)
+            ))?
+            .clone();
+        
+        drop(state);
+        
+        // Check allocator type and get buffer guard if bitmap-based
+        match self.allocator_type {
+            BlkAllocatorType::Fixed | BlkAllocatorType::Varsize => {
+                let allocator_trait = chunk.blk_allocator_mut();
+                let allocator = unsafe {
+                    &mut *(allocator_trait as *mut dyn BlkAllocator as *mut VarsizeBlkAllocator)
+                };
+                
+                // Return the guard directly - no cloning!
+                let guard = allocator.acquire_buffer().await;
+                Ok(Some(guard))
+            }
+            BlkAllocatorType::Append | BlkAllocatorType::None => {
+                Ok(None)
+            }
+        }
+    }
+
     /// Load block allocators from disk for recovery
-    /// Takes a map of chunk_id -> IOBuffer with allocator state
+    /// 
+    /// # Arguments
+    /// * `chunk_buffers` - Optional map of chunk_id -> IOBuffer with allocator state
+    ///                     If None, constructs fresh allocators for all chunks
     pub fn load_blk_allocator(&self, chunk_buffers: Option<HashMap<u32, IOBuffer>>) -> io::Result<()> {
         // Load current chunks (RCU read - fast!)
         let chunks = self.mutable_state.load().all_chunks.clone();
@@ -856,44 +1083,47 @@ impl VirtualDev {
         Ok(())
     }
     
-    /// Remove a chunk from this virtual device
-    pub fn remove_chunk(&self, chunk_id: u32) -> io::Result<()> {
-        // RCU Step 1: Load current state
-        let old_state = self.mutable_state.load_full();
-        
-        // Check if chunk exists
-        let chunk = old_state.all_chunks.get(&chunk_id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, 
-                format!("Chunk {} not found", chunk_id)))?;
-        
-        // RCU Step 2: Clone and modify
-        let mut new_state = (*old_state).clone();
-        
-        new_state.all_chunks.remove(&chunk_id);
-        new_state.total_chunk_num -= 1;
-        
-        // Update VDevInfo
-        let chunk_size = chunk.info().chunk_size;
-        new_state.vdev_info.num_primary_chunks -= 1;
-        new_state.vdev_info.vdev_size -= chunk_size;
-        
-        // Update stream_chunks mapping if needed
-        let stream_id = chunk.info().stream_id;
-        if stream_id != 0 {
-            if let Some(chunks) = new_state.stream_chunks.get_mut(&stream_id) {
-                chunks.retain(|&id| id != chunk_id);
-                if chunks.is_empty() {
-                    new_state.stream_chunks.remove(&stream_id);
-                }
-            }
+    /// Write VDevInfo to all specified physical devices (mirrored for redundancy)
+    /// Write VDevInfo to ALL physical devices (system-wide metadata)
+    /// 
+    /// VDevInfo is mirrored across all pdevs for redundancy and fast recovery.
+    /// This is different from ChunkInfo which is pdev-specific.
+    pub async fn write_vdev_info(&self) -> io::Result<()> {
+        // Get all pdevs from DeviceManager
+        let all_pdevs = crate::common::managers::device_mgr().get_all_pdevs();
+        if all_pdevs.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "No physical devices available"));
         }
         
-        // RCU Step 3: Store new state
-        self.mutable_state.store(Arc::new(new_state));
+        // Get current VDevInfo from state
+        let vdev_info = self.mutable_state.load().vdev_info;
+        
+        // VDevInfo is #[repr(C, packed)] so we can safely cast to bytes
+        let vinfo_bytes = unsafe {
+            std::slice::from_raw_parts(
+                &vdev_info as *const VDevInfo as *const u8,
+                std::mem::size_of::<VDevInfo>(),
+            )
+        };
+        let mut vinfo_buf = IOBuffer::new(VDevInfo::SIZE);
+        vinfo_buf.as_mut_slice()[..VDevInfo::SIZE].copy_from_slice(vinfo_bytes);
+
+        let vdev_offset = VDevInfo::vdev_sb_offset(self.vdev_id);
+        
+        println!("Writing VDevInfo id={} to ALL {} physical devices", self.vdev_id, all_pdevs.len());
+        
+        // Write to ALL pdevs in parallel
+        use futures::future::join_all;
+        let writes: Vec<_> = all_pdevs.iter()
+            .map(|pdev| pdev.write_super_block(&vinfo_buf, vdev_offset))
+            .collect();
+        
+        join_all(writes).await.into_iter().collect::<io::Result<Vec<_>>>()?;
         
         Ok(())
     }
 
+    /// Remove a chunk from this virtual device
     //
     // ================ I/O Operations ================
     //
@@ -1204,6 +1434,90 @@ impl VirtualDev {
         allocator.schedule_commit(bid)
     }
 
+    /// Destroy this virtual device (self-sufficient, handles everything)
+    /// 
+    /// Three-stage crash-safe destroy:
+    /// - Stage 1: Mark VDevInfo.slot_allocated=0 and persist → crash-safe checkpoint
+    /// - Stage 2: Free all chunks, clear resources
+    /// - Stage 3: Notify DeviceManager (remove from registry, free vdev_id, commit bitmap)
+    /// 
+    /// If crash between stages, recovery detects as "zombied VDev" and cleans up
+    pub async fn destroy(&self) -> io::Result<()> {
+        // Serialize all chunk management operations to prevent lost updates
+        let _guard = self.chunk_mgmt_mutex.lock().unwrap();
+        
+        println!("Destroying VirtualDev {} (id={})", self.name, self.vdev_id);
+        
+        // ========== STAGE 1: Mark VDevInfo as free (crash-safe checkpoint) ==========
+        println!("Stage 1: Marking VDev {} as free", self.vdev_id);
+        {
+            // Mark VDevInfo as free in memory
+            let old_state = self.mutable_state.load_full();
+            let mut new_state = (*old_state).clone();
+            new_state.vdev_info.set_free();
+            new_state.vdev_info.compute_checksum();
+            
+            // SAFE: Protected by chunk_mgmt_mutex - no concurrent modifications possible
+            self.mutable_state.store(Arc::new(new_state));
+            
+            // Persist to ALL pdevs (VDevInfo is system-wide metadata)
+            self.write_vdev_info().await?;
+        }
+        println!("Stage 1 complete: VDevInfo.slot_allocated=0 persisted to ALL pdevs");
+        
+        // If crash happens here:
+        // - VDevInfo.slot_allocated == 0
+        // - VDev slot bitmap bit == 1
+        // - Chunks may still exist
+        // → Recovery will detect this as zombied VDev and call cleanup_zombied_vdevs()
+        
+        // ========== STAGE 2: Cleanup chunks and resources ==========
+        println!("Stage 2: Cleaning up chunks and resources");
+        
+        // Collect chunk_ids and pdev_ids before cleanup
+        let (chunk_ids, pdev_ids) = {
+            let state = self.mutable_state.load();
+            let mut chunk_ids = Vec::new();
+            let mut pdev_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            
+            for chunk in state.all_chunks.values() {
+                chunk_ids.push(chunk.info().chunk_id);
+                pdev_ids.insert(chunk.physical_dev().pdev_id());
+            }
+            
+            (chunk_ids, pdev_ids)
+        };
+        
+        // Get PhysicalDev references from DeviceManager
+        let device_mgr = crate::common::managers::device_mgr();
+        let pdevs: Vec<Arc<PhysicalDev>> = pdev_ids.iter()
+            .filter_map(|&id| device_mgr.get_pdev(id))
+            .collect();
+        
+        println!("Destroying {} chunks across {} physical devices", chunk_ids.len(), pdevs.len());
+        
+        // Remove all chunks for this VDev from each pdev
+        // PhysicalDev handles the details (ChunkInfo, chunk bitmap, vdev_chunks map)
+        for pdev in &pdevs {
+            pdev.remove_chunks_for_vdev(self.vdev_id).await?;
+        }
+        
+        println!("VirtualDev {} cleanup complete, freed {} chunks", self.name, chunk_ids.len());
+        
+        // ========== STAGE 3: Notify DeviceManager ==========
+        // Remove from registry, free vdev_id, commit bitmap
+        // If this fails, VDev is already destroyed on disk - recovery will handle cleanup
+        let device_mgr = crate::common::managers::device_mgr();
+        if let Err(e) = device_mgr.on_vdev_destroyed(self.vdev_id).await {
+            eprintln!("Warning: Failed to notify DeviceManager of VDev {} destruction: {}", 
+                     self.vdev_id, e);
+            eprintln!("VDev is destroyed on disk - recovery will cleanup on restart");
+        }
+        
+        println!("VirtualDev {} (id={}) fully destroyed", self.name, self.vdev_id);
+        Ok(())
+    }
+
     /// Check if a block is allocated
     pub async fn is_blk_alloced(&self, blkid: &BlkId) -> bool {
         let chunk_num = blkid.chunk_num() as u32;
@@ -1260,8 +1574,49 @@ impl VirtualDev {
     /// Get number of chunks
     pub fn num_chunks(&self) -> u64 { self.mutable_state.load().vdev_info.num_primary_chunks as u64 }
     
-    /// Get all chunks
-    pub fn get_chunks(&self) -> Vec<Arc<Chunk>> { self.mutable_state.load().all_chunks.values().cloned().collect() }
+    /// Get chunk size (immutable)
+    pub fn chunk_size(&self) -> u64 { self.mutable_state.load().vdev_info.chunk_size as u64 }
+    
+    /// Get incremental chunk size (used for dynamic expansion)
+    pub fn incremental_chunk_size(&self) -> u64 { self.incremental_chunk_size }
+    
+    /// Get all chunks (unordered - from HashMap)
+    pub fn get_chunks(&self) -> Vec<Arc<Chunk>> { 
+        self.mutable_state.load().all_chunks.values().cloned().collect() 
+    }
+    
+    /// Get all chunks sorted by creation_order (cached - O(1) access)
+    /// 
+    /// This returns a pre-sorted list maintained internally, making it very fast.
+    /// Chunks are sorted by creation_order, which represents the order they were created.
+    pub fn get_chunks_by_creation_order(&self) -> Vec<Arc<Chunk>> {
+        self.mutable_state.load().chunks_by_creation_order.clone()
+    }
+    
+    /// Get the nth chunk in creation order (0-based index)
+    /// 
+    /// This returns the chunk at position N in the list sorted by creation_order.
+    /// Creation_order represents the order chunks were created - used for logical ordering.
+    /// 
+    /// # Performance
+    /// O(1) - uses cached sorted list (chunks_by_creation_order)
+    /// 
+    /// # Example
+    /// If VDev has 3 chunks with creation_orders [5, 2, 8], then:
+    /// - get_nth_chunk(0) returns chunk with creation_order 2
+    /// - get_nth_chunk(1) returns chunk with creation_order 5
+    /// - get_nth_chunk(2) returns chunk with creation_order 8
+    pub fn get_nth_chunk(&self, n: usize) -> Option<Arc<Chunk>> {
+        self.mutable_state.load()
+            .chunks_by_creation_order
+            .get(n)
+            .cloned()
+    }
+    
+    /// Get the actual number of chunks (from cached count)
+    pub fn num_chunks_actual(&self) -> usize {
+        self.mutable_state.load().all_chunks.len()
+    }
     
     /// Get allocator data (bitmap) for a specific chunk
     /// 

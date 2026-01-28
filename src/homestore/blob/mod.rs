@@ -19,15 +19,17 @@
 //! - BlobDeviceManager: Manages multiple BlobDevice instances
 //! - BlobDevice: Device-level blob management with multiple stream types
 //! - StreamBase: Common infrastructure for all stream types
-//! - BlkStream: Block-level stream (read/write/invalidate individual blocks)
+//! - BlkStream: Block-level stream (random access, no WriteUnits)
+//! - FixedBlkStream: Block-level stream with append-only WriteUnits (checkpoint-based flush)
 //! - AppendOnlyStream: Append-only byte stream (no reads, sequential writes)
 //! - BlobManager: Multi-device blob management (legacy)
 //! - BlobStream: Logical grouping of writes across chunks (legacy)
 //! - Block read tracking for concurrent access
 
-// New stream-based architecture
+// Stream-based architecture (transitional)
 pub mod stream_base;
 pub mod blk_stream;
+pub mod fixed_blk_stream;
 pub mod append_only_stream;
 pub mod blob_device_mgr;
 pub mod new_blob_dev;  // New BlobDevice design
@@ -38,9 +40,10 @@ pub mod blob_mgr;
 pub mod blob_stream;
 pub mod blk_read_tracker;
 
-// Re-exports for new architecture
-pub use stream_base::{StreamBase, StreamId, FlushSessionId, ChunkPool, StreamChunk};
+// Re-exports for stream-based architecture (transitional)
+pub use stream_base::{StreamBase, StreamId, StreamChunk};
 pub use blk_stream::BlkStream;
+pub use fixed_blk_stream::{FixedBlkStream, FixedBlkStreamConfig};
 pub use append_only_stream::AppendOnlyStream;
 pub use blob_device_mgr::{BlobDeviceManager, StreamInfo};
 pub use new_blob_dev::{BlobDevice as BlobDeviceNew, StreamType, StreamMetadata};

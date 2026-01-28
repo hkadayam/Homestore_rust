@@ -235,3 +235,52 @@ impl MetaBlk {
     }
 }
 
+//
+// ================ MetaBlkWrapper ================
+//
+
+/// Convenience wrapper around MetaBlk and MetaClient
+/// 
+/// This combines a MetaBlk with its MetaClient for easier metadata operations,
+/// eliminating the need to pass both around separately.
+pub struct MetaBlkWrapper {
+    meta_blk: MetaBlk,
+    meta_client: Arc<super::meta_client::MetaClient>,
+}
+
+impl MetaBlkWrapper {
+    /// Create a new MetaBlkWrapper by allocating a new metablk
+    pub async fn create(
+        meta_client: Arc<super::meta_client::MetaClient>,
+        name: &str,
+        estimated_data_size: Option<usize>,
+    ) -> io::Result<Self> {
+        let meta_blk = meta_client.create_meta_blk(name, estimated_data_size).await?;
+        Ok(Self { meta_blk, meta_client })
+    }
+    
+    /// Load an existing MetaBlkWrapper from a MetaBlk
+    pub fn load(meta_client: Arc<super::meta_client::MetaClient>, meta_blk: MetaBlk) -> Self {
+        Self { meta_blk, meta_client }
+    }
+    
+    /// Write data to the metablk
+    pub async fn write(&self, data: &[u8]) -> io::Result<()> {
+        self.meta_blk.write_data(data, &self.meta_client.meta_vdev).await
+    }
+    
+    /// Read data from the metablk
+    pub async fn read(&self) -> io::Result<iomgr::IOBuffer> {
+        self.meta_blk.read_data(&self.meta_client.meta_vdev).await
+    }
+    
+    /// Get reference to underlying MetaBlk
+    pub fn meta_blk(&self) -> &MetaBlk {
+        &self.meta_blk
+    }
+    
+    /// Get reference to MetaClient
+    pub fn meta_client(&self) -> &Arc<super::meta_client::MetaClient> {
+        &self.meta_client
+    }
+}

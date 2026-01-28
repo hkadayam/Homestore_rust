@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 
-use crate::homestore::device::virtual_dev::VirtualDev;
-use crate::homestore::common::managers::DeviceManager;
+use crate::device::virtual_dev::VirtualDev;
+use crate::common::managers::DeviceManager;
 
 pub type StreamId = u64;
 pub type FlushSessionId = u64;

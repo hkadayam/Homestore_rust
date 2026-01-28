@@ -1,5 +1,4 @@
 /*********************************************************************************
- * Modifications Copyright 2017-2019 eBay Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -34,10 +33,10 @@ use std::io;
 use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
-use crate::homestore::device::virtual_dev::VirtualDev;
-use crate::homestore::meta::meta_blk::MetaBlk;
-use crate::homestore::meta::meta_client::MetaClient;
-use crate::homestore::blob::types::BlkId;
+use crate::device::virtual_dev::VirtualDev;
+use crate::meta::meta_blk::MetaBlk;
+use crate::meta::meta_client::MetaClient;
+use crate::blob::types::BlkId;
 use iomgr::IOBuffer;
 
 use super::stream_base::StreamBase;
@@ -59,24 +58,20 @@ impl BlkStream {
     /// Create a new BlkStream
     pub async fn create(
         vdev: Arc<VirtualDev>,
-        mut metadata: StreamMetadata,
-        stream_mblk: MetaBlk,
+        metadata: StreamMetadata,
+        mut stream_mblk: MetaBlk,
         meta_client: Arc<MetaClient>,
     ) -> io::Result<Self> {
-        // TODO: Initialize stream, potentially modify metadata
-        // e.g., allocate initial chunks and update metadata.chunk_list
-        
-        // Create StreamBase
-        let stream_base = StreamBase::new(vdev, metadata.clone());
-        
         // Write metadata ONCE after initialization
         let metadata_bytes = bincode::serialize(&metadata)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         stream_mblk.write_data(&metadata_bytes, &meta_client.meta_vdev).await?;
         
+        // Create StreamBase (takes ownership of stream_mblk)
+        let stream_base = StreamBase::new(vdev, metadata, stream_mblk);
+        
         Ok(Self {
             stream_base,
-            stream_mblk,
             meta_client,
         })
     }
@@ -86,38 +81,37 @@ impl BlkStream {
         vdev: Arc<VirtualDev>,
         metadata: StreamMetadata,
         stream_mblk: MetaBlk,
+        chunk_metablks: Vec<MetaBlk>,
         meta_client: Arc<MetaClient>,
     ) -> io::Result<Self> {
-        // Create StreamBase with loaded metadata (takes ownership of stream_mblk)
-        let stream_base = StreamBase::new(vdev, metadata, stream_mblk);
+        // Step 1: Load StreamBase with existing chunks and their metadata
+        let stream_base = StreamBase::load(vdev.clone(), metadata, stream_mblk, chunk_metablks.clone())?;
         
-        // TODO: Load any BlkStream-specific state if needed
+        // Step 2: Read allocator state from chunk metablks and initialize block allocators
+        // Build HashMap<chunk_id, IOBuffer> with raw allocator data and pass it on to vdev.
+        let mut chunk_buffers = std::collections::HashMap::new();
+        let stream_chunks = stream_base.chunks();
+        
+        for (idx, stream_chunk) in stream_chunks.iter().enumerate() {
+            if let Some(ref chunk_meta_blk) = stream_chunk.chunk_meta_blk {
+                // Read the raw allocator data as IOBuffer (no deserialization, no copy)
+                let allocator_data = chunk_meta_blk.read_data(&meta_client.meta_vdev).await?;
+                chunk_buffers.insert(stream_chunk.chunk_id(), allocator_data);
+            }
+        }
+        
+        // Step 3: Let VirtualDev initialize block allocators for all chunks
+        vdev.load_blk_allocator(Some(chunk_buffers))?;
+        
         Ok(Self {
             stream_base,
             meta_client,
         })
     }
     
-    /// Update metadata (e.g., after chunk expansion)
-    pub async fn update_metadata(&self) -> io::Result<()> {
-        let metadata = StreamMetadata {
-            stream_id: self.stream_base.stream_id(),
-            stream_type: super::new_blob_dev::StreamType::BlkStream,
-            chunk_list: self.stream_base.chunks().to_vec(),
-            chunk_size: self.stream_base.chunk_size(),
-            max_chunks_in_pool: self.stream_base.metadata.max_chunks_in_pool,
-        };
-        
-        let metadata_bytes = bincode::serialize(&metadata)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        self.stream_base.stream_mblk().write_data(&metadata_bytes, &self.meta_client.meta_vdev).await?;
-        
-        Ok(())
-    }
-    
     /// Get current chunk list
     pub fn get_chunk_list(&self) -> Vec<u32> {
-        self.stream_base.chunks().to_vec()
+        self.stream_base.get_chunk_ids()
     }
     
     /// Read from a block

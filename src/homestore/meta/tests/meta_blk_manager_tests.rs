@@ -124,7 +124,8 @@ impl TestClient {
         }
         
         // Create and write MetaBlk
-        let meta_blk = client.create_meta_blk(None, Some(data.len())).await?;
+        let name = format!("test_meta_{}", own_id);
+        let meta_blk = client.create_meta_blk(&name, Some(data.len())).await?;
         let mut buf = IOBuffer::new(data.len());
         buf.as_mut_slice().copy_from_slice(&data);
         client.write_meta_blk(meta_blk.clone(), &buf).await?;

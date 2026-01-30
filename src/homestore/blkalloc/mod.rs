@@ -13,3 +13,5 @@ pub mod varsize_blk_allocator;
 pub use segment_manager::*;
 pub use blk_allocator::*;
 pub use bitmap_blk_allocator::*;
+pub mod empty_blk_allocator;
+pub use empty_blk_allocator::*;

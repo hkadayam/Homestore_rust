@@ -6,5 +6,6 @@
   "rust-analyzer.server.extraEnv": {
     "RUST_LOG": "info"
   },
-  "rust-analyzer.checkOnSave": true
+  "rust-analyzer.checkOnSave": true,
+  "editor.inlayHints.enabled": "offUnlessPressed"
 }

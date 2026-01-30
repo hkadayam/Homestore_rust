@@ -268,7 +268,6 @@ impl IdReserver {
 // Thread safety: IdReserver is thread-safe due to internal Mutex
 unsafe impl Send for IdReserver {}
 unsafe impl Sync for IdReserver {}
-
 #[cfg(test)]
 mod tests {
     use super::*;

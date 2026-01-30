@@ -17,18 +17,34 @@ pub type FlushSessionId = u64;
 pub struct ChunkPool {
     /// Available chunks by size (chunk_size -> Vec<Arc<Chunk>>)
     pools: Mutex<HashMap<u64, Vec<Arc<super::chunk::Chunk>>>>,
+    /// Maximum number of chunks to keep in pool per size
+    pool_limit: usize,
 }
 
 impl ChunkPool {
-    pub fn new() -> Self {
+    pub fn new(pool_limit: usize) -> Self {
         Self {
             pools: Mutex::new(HashMap::new()),
+            pool_limit,
         }
+    }
+    
+    /// Check if there's room for more chunks of this size
+    pub fn has_room(&self, chunk_size: u64) -> bool {
+        self.pools.lock()
+            .get(&chunk_size)
+            .map(|v| v.len() < self.pool_limit)
+            .unwrap_or(true)  // If no pool exists yet, we have room
     }
     
     /// Return a chunk to the pool
     /// 
-    /// Caller is responsible for deactivating the chunk before returning it.
+    /// Caller is responsible for:
+    /// 1. Checking has_room() before deactivating the chunk
+    /// 2. Deactivating the chunk before returning it
+    /// 
+    /// This method always accepts the chunk - the limit check should be done
+    /// via has_room() before deactivation to decide whether to pool or remove.
     pub fn return_chunk(&self, chunk: Arc<super::chunk::Chunk>) {
         let chunk_size = chunk.info().chunk_size;
         let mut pools = self.pools.lock();

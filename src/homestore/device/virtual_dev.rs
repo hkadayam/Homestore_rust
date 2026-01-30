@@ -31,7 +31,7 @@ use super::{
 };
 use crate::{
     blkalloc::BlkAllocator,
-    common::{BlkAllocHints, BlkAllocStatus, BlkId, BlkIds},
+    common::{BlkAllocHints, BlkAllocStatus, BlkId, BlkIds, BlkNum},
 };
 
 /// Mutable state of VirtualDev - uses RCU (Read-Copy-Update) for lock-free reads
@@ -113,8 +113,7 @@ pub struct VirtualDev {
     /// Used by expand() for dynamic VDevs
     incremental_chunk_size: u64,
     
-    /// Optional chunk pool for efficient chunk reuse (if enable_chunk_pooling=true)
-    /// None if chunk pooling is disabled
+    /// Optional chunk pool for efficient chunk reuse, None if chunk pooling is disabled
     chunk_pool: Option<Mutex<ChunkPool>>,
 }
 
@@ -133,8 +132,17 @@ pub struct VDevParameters {
     pub num_mirrors: u32, // Number of mirrors to use for this Vdev, currently not supported
     pub alloc_type: BlkAllocatorType, // Type of the block allocator to alloc blks for this Vdev
     pub chunk_sel_type: ChunkSelectorType, // Type decides which chunk to use for allocation
-    pub enable_chunk_pooling: bool, // Enable chunk pooling for efficient reuse, when true, shrunk chunks are kept 
-                                    // in a pool and reused by expand() for future allocations. Only for dynamic VDevs
+    pub chunk_pool_limit: Option<usize>, // Chunk pool limit: None = no pooling, Some(n) = pool up to n chunks per size
+                                         // Only for dynamic VDevs
+}
+
+/// Which chunk to shrink
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChunkToShrink {
+    /// Shrink the last chunk (highest creation_order)
+    Last,
+    /// Shrink a specific chunk by ID
+    Specific(u32),
 }
 
 /// Multi-physical device options
@@ -263,11 +271,7 @@ impl VirtualDev {
                 chunk_selector_type: ChunkSelectorType::from_u8(vdev_info.chunk_sel_type),
                 use_slab_allocator: vdev_info.use_slab_allocator != 0,
                 incremental_chunk_size: vparam.incremental_chunk_size,
-                chunk_pool: if vparam.enable_chunk_pooling {
-                    Some(Mutex::new(ChunkPool::new()))
-                } else {
-                    None
-                },
+                chunk_pool: vparam.chunk_pool_limit.map(|limit| Mutex::new(ChunkPool::new(limit))),
                 chunk_mgmt_mutex: Mutex::new(()),
                 mutable_state: ArcSwap::from_pointee(VDevMutableState {
                     vdev_info,
@@ -326,11 +330,7 @@ impl VirtualDev {
             chunk_selector_type: ChunkSelectorType::from_u8(vdev_info.chunk_sel_type),
             use_slab_allocator: vdev_info.use_slab_allocator != 0,
             incremental_chunk_size: vparam.incremental_chunk_size,
-            chunk_pool: if vparam.enable_chunk_pooling {
-                Some(Mutex::new(ChunkPool::new()))
-            } else {
-                None
-            },
+            chunk_pool: vparam.chunk_pool_limit.map(|limit| Mutex::new(ChunkPool::new(limit))),
             chunk_mgmt_mutex: Mutex::new(()),
             mutable_state: ArcSwap::from_pointee(VDevMutableState {
                 vdev_info,
@@ -444,11 +444,7 @@ impl VirtualDev {
             chunk_selector_type: ChunkSelectorType::from_u8(vdev_info.chunk_sel_type),
             use_slab_allocator: vdev_info.use_slab_allocator != 0,
             incremental_chunk_size,
-            chunk_pool: if enable_pooling {
-                Some(Mutex::new(ChunkPool::new()))
-            } else {
-                None
-            },
+            chunk_pool: None, // No pooling by default during recovery, call enable_chunk_pooling() to enable
             chunk_mgmt_mutex: Mutex::new(()),
             mutable_state: ArcSwap::from_pointee(VDevMutableState {
                 vdev_info,
@@ -502,6 +498,22 @@ impl VirtualDev {
         };
         
         self.chunk_selector.update(selector);
+    }
+
+    /// Enable chunk pooling with a specified limit
+    /// 
+    /// This should be called after load() for dynamic VDevs if chunk pooling is desired.
+    /// When enabled, shrunk chunks are deactivated and kept in a pool for reuse by expand().
+    /// 
+    /// # Arguments
+    /// * `pool_limit` - Maximum number of chunks to keep in pool per chunk size
+    /// 
+    /// # Note
+    /// - Only applicable to Dynamic VDevs
+    /// - If already enabled, this will replace the existing pool with a new limit
+    pub fn enable_chunk_pooling(&mut self, pool_limit: usize) {
+        self.chunk_pool = Some(Mutex::new(ChunkPool::new(pool_limit)));
+        println!("VirtualDev '{}': Enabled chunk pooling with limit={}", self.name, pool_limit);
     }
 
     /// Expand VirtualDev by adding a new chunk
@@ -607,13 +619,14 @@ impl VirtualDev {
     /// In both cases, the chunk is removed from VDev's all_chunks map.
     /// 
     /// # Arguments
-    /// * `chunk_id` - ID of chunk to shrink
+    /// * `which` - Which chunk to shrink (Last or Specific(chunk_id))
     /// 
     /// # Returns
-    /// Ok(()) if successful, or error if:
+    /// Ok(chunk_id) - ID of the chunk that was shrunk, or error if:
     /// - Chunk not found
     /// - Not a dynamic VDev
-    pub async fn shrink(&self, chunk_id: u32) -> io::Result<()> {
+    /// - No chunks available to shrink
+    pub async fn shrink(&self, which: ChunkToShrink) -> io::Result<u32> {
         // Serialize all chunk management operations to prevent lost updates
         let _guard = self.chunk_mgmt_mutex.lock().unwrap();
         
@@ -622,11 +635,24 @@ impl VirtualDev {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "Cannot shrink static vdev"));
         }
         
-        // Get the chunk
+        // Get the chunk to remove (INSIDE mutex - thread-safe!)
         let state = self.mutable_state.load();
-        let chunk = state.all_chunks.get(&chunk_id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("Chunk {} not found", chunk_id)))?
-            .clone();
+        let chunk = match which {
+            ChunkToShrink::Last => {
+                // Get last chunk by creation_order (safest for sequential shrinking)
+                state.chunks_by_creation_order.last()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No chunks to shrink"))?
+                    .clone()
+            }
+            ChunkToShrink::Specific(chunk_id) => {
+                state.all_chunks.get(&chunk_id)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, 
+                        format!("Chunk {} not found", chunk_id)))?
+                    .clone()
+            }
+        };
+        
+        let chunk_id = chunk.chunk_id();
                
         // Remove from VDev state
         drop(state);
@@ -634,24 +660,34 @@ impl VirtualDev {
         let mut new_state = (*old_state).clone();
         new_state.all_chunks.remove(&chunk_id);
         new_state.total_chunk_num -= 1;
+        
+        // Update vdev_size incrementally (keep size() accurate)
+        new_state.vdev_info.vdev_size -= chunk.info().chunk_size as u64;
+        new_state.vdev_info.num_primary_chunks -= 1;
+        
         new_state.chunks_by_creation_order = new_state.all_chunks.values().cloned().collect();
         new_state.chunks_by_creation_order.sort_by_key(|c| c.creation_order());
         self.mutable_state.store(Arc::new(new_state));
         
         let pdev = chunk.physical_dev();
         
-        // If pooling enabled: deactivate + add to pool
+        // If pooling enabled: check if pool has room, then deactivate + add to pool
         // Otherwise: directly remove from pdev
         if let Some(ref pool) = self.chunk_pool {
-            pdev.deactivate_chunk(&chunk).await?;
-            pool.lock().unwrap().return_chunk(chunk.clone());
-            println!("Chunk {} deactivated and moved to pool", chunk_id);
+            if pool.lock().unwrap().has_room(chunk.info().chunk_size) {
+                pdev.deactivate_chunk(&chunk).await?;
+                pool.lock().unwrap().return_chunk(chunk.clone());
+                println!("Chunk {} deactivated and moved to pool", chunk_id);
+            } else {
+                pdev.remove_chunk(&chunk).await?;
+                println!("Chunk {} removed (pool full)", chunk_id);
+            }
         } else {
             pdev.remove_chunk(&chunk).await?;
             println!("Chunk {} removed", chunk_id);
         }
         
-        Ok(())
+        Ok(chunk_id)
     }
     
     /// Get the Nth chunk (0-indexed), creating it if it doesn't exist
@@ -823,6 +859,7 @@ impl VirtualDev {
         use crate::blkalloc::{
             fixed_blk_allocator::FixedBlkAllocator,
             varsize_blk_allocator::{VarsizeBlkAllocConfig, VarsizeBlkAllocator},
+            empty_blk_allocator::EmptyBlkAllocator,
             BlkAllocConfig,
         };
 
@@ -891,7 +928,9 @@ impl VirtualDev {
                 return Err(io::Error::new(io::ErrorKind::Unsupported, "AppendBlkAllocator not yet implemented"));
             }
             BlkAllocatorType::None => {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "Cannot create allocator with type None"));
+                // Create an EmptyBlkAllocator for log streams
+                let allocator = EmptyBlkAllocator::new();
+                Box::new(allocator)
             }
         };
 
@@ -941,6 +980,10 @@ impl VirtualDev {
         new_state.all_chunks.insert(chunk_id, Arc::clone(&chunk));
         new_state.total_chunk_num += 1;
         
+        // Update vdev_size incrementally (keep size() accurate)
+        new_state.vdev_info.vdev_size += chunk.info().chunk_size as u64;
+        new_state.vdev_info.num_primary_chunks += 1;
+        
         // Update next_creation_order to be max(current, chunk_creation_order + 1)
         new_state.next_creation_order = new_state.next_creation_order.max(chunk.creation_order() + 1);
         
@@ -956,8 +999,11 @@ impl VirtualDev {
 
     /// Update runtime VDevInfo statistics from actual chunks (ChunkInfo as source of truth)
     /// 
-    /// This should be called after recovery to compute accurate vdev_size and num_primary_chunks
+    /// This is primarily used after recovery to recompute accurate vdev_size and num_primary_chunks
     /// from the actual chunks loaded, making ChunkInfo the single source of truth.
+    /// 
+    /// During normal operation, vdev_size is maintained incrementally by on_chunk_found() and shrink(),
+    /// so calling this is not necessary. However, it can be used to verify/fix size inconsistencies.
     /// 
     /// Fields updated (in-memory only, not persisted):
     /// - vdev_size: Sum of all chunk sizes

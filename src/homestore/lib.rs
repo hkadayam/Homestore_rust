@@ -28,7 +28,8 @@ pub mod blkalloc;
 pub mod common;
 pub mod meta;
 pub mod blob;
-pub mod store;  // New: Specialized VirtualDev implementations
+pub mod streams;  // Stream-based Virtual Device implementations
+pub mod index;    // B-tree index implementations (COW B-tree)
 
 pub use device::*;
 pub use checkpoint::*;
@@ -36,4 +37,5 @@ pub use meta::*;
 pub use blkalloc::*;
 pub use common::*;
 pub use blob::*;
-pub use store::*;
+pub use streams::*;
+pub use index::*;

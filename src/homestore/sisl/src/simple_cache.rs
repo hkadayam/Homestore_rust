@@ -256,6 +256,87 @@ where
                 .build(),
         }
     }
+
+    /// Create a cache with an eviction filter
+    ///
+    /// The eviction filter is called before evicting an entry. If it returns `false`,
+    /// the entry will not be evicted and will be moved to the back of the LRU queue.
+    ///
+    /// This is useful for preventing eviction of entries that are still in use
+    /// (e.g., dirty entries being flushed, or entries with external references).
+    ///
+    /// # Arguments
+    ///
+    /// * `max_capacity` - Maximum number of entries
+    /// * `filter` - Function that returns `true` to allow eviction, `false` to veto
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use sisl_rust::simple_cache::SimpleCache;
+    /// use std::sync::Arc;
+    ///
+    /// // Only allow eviction if refcount is 1 (only cache holds it)
+    /// let cache = SimpleCache::<u64, Arc<Vec<u8>>>::new_with_filter(
+    ///     1000,
+    ///     |_key, value| Arc::strong_count(value) == 1
+    /// );
+    ///
+    /// cache.insert(1, Arc::new(vec![1, 2, 3]));
+    ///
+    /// // Hold a reference
+    /// let handle = cache.get(&1).unwrap();
+    ///
+    /// // Cache cannot evict this entry while handle exists
+    /// // (refcount > 1, filter returns false)
+    /// ```
+    pub fn new_with_filter<F>(max_capacity: u64, filter: F) -> Self
+    where
+        F: Fn(&K, &V) -> bool + Send + Sync + 'static,
+    {
+        Self {
+            cache: Cache::builder()
+                .max_capacity(max_capacity)
+                .eviction_filter(filter)
+                .build(),
+        }
+    }
+
+    /// Create a weighted cache with an eviction filter
+    ///
+    /// Combines custom weight calculation with eviction filtering.
+    ///
+    /// # Arguments
+    ///
+    /// * `max_capacity` - Maximum total weight
+    /// * `weigher` - Function that returns the weight of each entry
+    /// * `filter` - Function that returns `true` to allow eviction, `false` to veto
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use sisl_rust::simple_cache::SimpleCache;
+    /// use std::sync::Arc;
+    ///
+    /// let cache = SimpleCache::<u64, Arc<Vec<u8>>>::new_weighted_with_filter(
+    ///     10_000,  // Max weight
+    ///     |_key, value| (value.len() / 512) as u32,  // Weight in blocks
+    ///     |_key, value| Arc::strong_count(value) == 1  // Only evict if not shared
+    /// );
+    /// ```
+    pub fn new_weighted_with_filter<W, F>(max_capacity: u64, weigher: W, filter: F) -> Self
+    where
+        W: Fn(&K, &V) -> u32 + Send + Sync + 'static,
+        F: Fn(&K, &V) -> bool + Send + Sync + 'static,
+    {
+        Self {
+            cache: Cache::builder()
+                .max_capacity(max_capacity)
+                .weigher(weigher)
+                .eviction_filter(filter)
+                .build(),
+        }
+    }
     
     /// Create a cache builder for advanced configuration
     /// 

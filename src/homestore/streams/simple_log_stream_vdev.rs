@@ -111,10 +111,13 @@ pub struct SimpleLogStreamVdev {
     /// Logical stream offset (tail position)
     tail_offset: AtomicU64,
     
+    /// Target size - size to maintain/shrink back to on truncate
+    target_size: u64,
+    
     /// Per-session buffers (for concurrent appends)
     session_buffers: Vec<SessionBuffer>,
     
-    /// Metadata block wrapper (stores only tail_offset)
+    /// Metadata block wrapper (stores tail_offset and target_size)
     append_meta_blk: MetaBlkWrapper,
 }
 
@@ -138,16 +141,20 @@ impl SimpleLogStreamVdev {
         
         let block_size = vdev.block_size();
         let vdev_id = vdev.vdev_id();
+        let target_size = vdev.size();  // Capture target size after creation
         
-        // Allocate metadata block (stores only tail_offset)
+        // Allocate metadata block (stores tail_offset and target_size)
         let append_meta_blk = MetaBlkWrapper::create(
             meta_client,
             &format!("simple_log_stream_{}", vdev_id),
             None,
         ).await?;
         
-        // Initial metadata: tail_offset = 0
-        let metadata = SimpleLogStreamMetadata { tail_offset: 0 };
+        // Initial metadata: tail_offset = 0, target_size = vdev.size()
+        let metadata = SimpleLogStreamMetadata { 
+            tail_offset: 0,
+            target_size,
+        };
         let serialized = bincode::serialize(&metadata)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         append_meta_blk.write(&serialized).await?;
@@ -160,6 +167,7 @@ impl SimpleLogStreamVdev {
         Ok(Self {
             vdev,
             tail_offset: AtomicU64::new(0),
+            target_size,
             session_buffers,
             append_meta_blk,
         })
@@ -189,7 +197,7 @@ impl SimpleLogStreamVdev {
         
         let append_meta_blk = MetaBlkWrapper::load(meta_client.clone(), meta_blk);
         
-        // Load metadata (only tail_offset) - zero-copy
+        // Load metadata (tail_offset and target_size) - zero-copy
         let buffer = append_meta_blk.read().await?;
         let metadata: SimpleLogStreamMetadata = bincode::deserialize(
             buffer.as_slice()
@@ -203,6 +211,7 @@ impl SimpleLogStreamVdev {
         let append_log = Self {
             vdev,
             tail_offset: AtomicU64::new(metadata.tail_offset),
+            target_size: metadata.target_size,
             session_buffers,
             append_meta_blk,
         };
@@ -365,7 +374,10 @@ impl SimpleLogStreamVdev {
         Ok(buf.as_slice()[offset_adjustment..offset_adjustment + size].to_vec())
     }
     
-    /// Truncate the log - reset tail to 0 (reuses existing chunks)
+    /// Truncate the log - reset tail to 0 and shrink back to target size
+    /// 
+    /// This removes any chunks that were added beyond the target allocation,
+    /// effectively returning the vdev to its baseline capacity.
     pub async fn truncate(&self) -> io::Result<()> {
         self.tail_offset.store(0, Ordering::Release);
         
@@ -375,6 +387,24 @@ impl SimpleLogStreamVdev {
             session_buf.buffered_size.store(0, Ordering::Release);
         }
         
+        // Shrink back to target size by removing excess chunks from the end
+        while self.vdev.size() > self.target_size {          
+            // Shrink last chunk (safest - LIFO order)
+            let before_size = self.vdev.size();
+            let removed_chunk_id = self.vdev.shrink(crate::device::ChunkToShrink::Last).await?;
+            
+            let after_size = self.vdev.size();
+            println!("SimpleLogStreamVdev: Removed chunk {} (size: {} -> {} bytes)",
+                     removed_chunk_id, before_size, self.vdev.size());
+            
+            // Safety check: ensure we're making progress
+            if after_size >= before_size {
+                return Err(io::Error::new(io::ErrorKind::Other, 
+                    "Shrink failed to reduce size - infinite loop prevention"));
+            }
+        }
+        
+        // Persist metadata
         self.persist_metadata(0).await?;
         Ok(())
     }
@@ -438,7 +468,10 @@ impl SimpleLogStreamVdev {
     }
     
     async fn persist_metadata(&self, tail_offset: u64) -> io::Result<()> {
-        let metadata = SimpleLogStreamMetadata { tail_offset };
+        let metadata = SimpleLogStreamMetadata { 
+            tail_offset,
+            target_size: self.target_size,
+        };
         let serialized = bincode::serialize(&metadata)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         
@@ -476,8 +509,9 @@ impl SimpleLogStreamVdev {
     }
 }
 
-/// Metadata for SimpleLogStreamVdev (minimal - only tail_offset)
+/// Metadata for SimpleLogStreamVdev (minimal - tail_offset and target_size)
 #[derive(Serialize, Deserialize)]
 struct SimpleLogStreamMetadata {
     tail_offset: u64,
+    target_size: u64,
 }

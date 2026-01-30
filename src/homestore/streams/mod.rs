@@ -12,16 +12,23 @@
  *
  *********************************************************************************/
 
-//! Store - Specialized Virtual Device implementations
+//! Streams - Stream-based Virtual Device implementations
 //!
-//! This module provides high-level storage abstractions built on top of
-//! the core device layer. Each store type provides a different access pattern:
+//! This module provides high-level stream abstractions built on top of
+//! the core device layer. Each stream type provides a different access pattern:
 //! - SimpleLogStreamVdev: Simple append-only log stream operations
-//! - FixedBlkStreamVdev: Fixed-size block stream operations
+//! - FixedBlkStreamVdev: Fixed-size block stream operations with invalidation
+//!
+//! ## StreamsManager
+//! The `StreamsManager` is the central manager for all stream-based vdevs,
+//! providing type-specific APIs for creating and loading stream vdevs with
+//! separate meta_clients for each stream type.
 
 pub mod simple_log_stream_vdev;
 pub mod fixed_blk_stream_vdev;
+pub mod streams_manager;
 
 // Re-exports
 pub use simple_log_stream_vdev::SimpleLogStreamVdev;
-pub use fixed_blk_stream_vdev::FixedBlkStreamVdev;
+pub use fixed_blk_stream_vdev::{FixedBlkStreamVdev, FixedBlkStreamConfig};
+pub use streams_manager::StreamsManager;

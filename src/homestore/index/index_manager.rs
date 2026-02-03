@@ -28,8 +28,8 @@ use crate::meta::{MetaBlkWrapper, MetaClient};
 use crate::device::virtual_dev::{VirtualDev, VDevParameters};
 use crate::device::{HSDevType, BlkAllocatorType, ChunkSelectorType, VDevSizeType, MultiPDevOpts};
 use crate::streams::{SimpleLogStreamVdev, FixedBlkStreamVdev, FixedBlkStreamConfig};
-use super::cow_btree::COWBtree;
-use super::btree_node::{BtreeNodePtr, BNodeId};
+use super::btree::underlying::cow_btree::COWBtree;
+use super::btree::btree_node::{BtreeNodePtr, BNodeId};
 use sisl_rust::SimpleCache;
 use iomgr::IOBuffer;
 

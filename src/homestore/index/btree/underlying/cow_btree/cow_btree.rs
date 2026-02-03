@@ -1,5 +1,4 @@
 /***************************************************************************
- * ****** Modifications Copyright 2017-2019 eBay Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -12,8 +11,8 @@
  * License for the specific language governing permissions and limitations
  * under the License.
  *
- ***************************************************************
- * ***** */
+ * Author: Harihara Kadayam <harihara.kadayam@gmail.com>
+ ***************************************************************************/
 
 //! Copy-On-Write B-tree Implementation
 //!
@@ -53,8 +52,8 @@ use crate::common::BlkId;
 use iomgr::IOBuffer;
 use crate::meta::{MetaBlkWrapper, MetaClient};
 use crate::streams::{SimpleLogStreamVdev, FixedBlkStreamVdev, FixedBlkStreamConfig};
-use super::btree_node::*;
-use super::index_manager::COWBtreeMetadata;
+use crate::index::btree::btree_node::*;
+use crate::index::index_manager::COWBtreeMetadata;
 
 /// Maximum number of concurrent checkpoint sessions
 const MAX_CP_SESSIONS: usize = 2;

@@ -1,5 +1,4 @@
 /***************************************************************************
- * ****** Modifications Copyright 2017-2019 eBay Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -12,8 +11,8 @@
  * License for the specific language governing permissions and limitations
  * under the License.
  *
- ***************************************************************
- * ***** */
+ * Author: Harihara Kadayam <harihara.kadayam@gmail.com>
+ ***************************************************************************/
 
 //! MemBtree - Simple In-Memory Storage for Btree Validation
 //!
@@ -41,9 +40,11 @@
 
 use std::collections::HashMap;
 use std::sync::{RwLock, Arc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use async_trait::async_trait;
 
-use super::btree_node::{BNodeId, NodeCore, PersistentHeader};
-use super::btree_base::{UnderlyingBtree, BtreeError};
+use crate::index::btree::btree_node::{BNodeId, NodeCore};
+use crate::index::btree::btree::{UnderlyingBtree, BtreeError};
 
 //================================================================================
 // Phase 8: MemBtree - In-Memory Storage Implementation
@@ -62,6 +63,9 @@ pub struct MemBtree {
 
     /// Node size for this btree (fixed size for all nodes)
     node_size: u32,
+
+    /// Next node ID to allocate (atomic for thread-safety)
+    next_node_id: AtomicU64,
 }
 
 impl MemBtree {
@@ -75,7 +79,13 @@ impl MemBtree {
         Self {
             nodes: RwLock::new(HashMap::new()),
             node_size,
+            next_node_id: AtomicU64::new(1), // Start from 1
         }
+    }
+
+    /// Allocate a new node ID
+    fn allocate_node_id(&self) -> BNodeId {
+        self.next_node_id.fetch_add(1, Ordering::SeqCst)
     }
 
     /// Get node count (for debugging/testing)
@@ -89,6 +99,7 @@ impl MemBtree {
     }
 }
 
+#[async_trait]
 impl UnderlyingBtree for MemBtree {
     /// Read node from memory - returns UNLOCKED node
     ///
@@ -119,7 +130,7 @@ impl UnderlyingBtree for MemBtree {
     ///
     /// # Returns
     /// * `Ok(())` - Always succeeds (no-op)
-    async fn write_node(&self, _node: &super::btree_node::Node) -> Result<(), BtreeError> {
+    async fn write_node(&self, _node: &crate::index::btree::btree_node::Node) -> Result<(), BtreeError> {
         // For MemBtree, nodes are already in memory, no-op
         // Node modifications happen in-place on the buffer
         Ok(())
@@ -127,11 +138,10 @@ impl UnderlyingBtree for MemBtree {
 
     /// Create new node in memory
     ///
-    /// Creates a new node with the given ID and type, adds it to the HashMap.
+    /// Creates a new node, allocating node_id internally, and adds it to the HashMap.
     /// Returns UNLOCKED node that Btree layer will lock as needed.
     ///
     /// # Arguments
-    /// * `node_id` - ID for the new node
     /// * `is_leaf` - Whether this is a leaf node
     /// * `node_type` - Node type (0=SimpleNode, 1=VarKeyNode)
     ///
@@ -139,17 +149,14 @@ impl UnderlyingBtree for MemBtree {
     /// * `Ok(Arc<NodeCore>)` - Unlocked new node
     async fn create_node(
         &self,
-        node_id: BNodeId,
         is_leaf: bool,
         node_type: u8,
     ) -> Result<Arc<NodeCore>, BtreeError> {
+        // Allocate new node ID (storage layer responsibility)
+        let node_id = self.allocate_node_id();
+
         // Create new node buffer
-        let mut core = NodeCore::new(node_id, is_leaf, self.node_size);
-
-        // Set node_type in header
-        core.get_persistent_header_mut().node_type = node_type;
-
-        let core = Arc::new(core);
+        let core = Arc::new(NodeCore::new(node_id, is_leaf, self.node_size));
 
         // Add to in-memory storage
         let mut nodes = self.nodes.write().unwrap();
@@ -178,6 +185,22 @@ impl UnderlyingBtree for MemBtree {
 
         Ok(())
     }
+
+    /// Notify storage that root node has changed
+    ///
+    /// For MemBtree, this is a no-op since there's no persistence.
+    /// In a persistent storage implementation (e.g., COWBtree), this would
+    /// persist the root node ID to metadata.
+    ///
+    /// # Arguments
+    /// * `root_node_id` - New root node ID
+    ///
+    /// # Returns
+    /// * `Ok(())` - Always succeeds (no-op for MemBtree)
+    async fn on_root_changed(&self, root_node_id: BNodeId) -> Result<(), BtreeError> {
+        println!("MemBtree: Root changed to node {}", root_node_id);
+        Ok(())
+    }
 }
 
 //================================================================================
@@ -191,20 +214,19 @@ impl MemBtree {
     ///
     /// # Arguments
     /// * `node_size` - Size of each node in bytes
-    /// * `root_node_id` - ID for the root node
     ///
     /// # Returns
-    /// * Btree with MemBtree storage
-    pub fn create_btree<K, V>(
-        node_size: u32,
-        root_node_id: BNodeId,
-    ) -> super::btree_base::Btree<K, V>
+    /// * Result with Btree and MemBtree storage, or BtreeError
+    pub async fn create_btree<K, V>(
+        node_size: u32
+    ) -> Result<crate::index::btree::btree::Btree<K, V>, crate::index::btree::btree::BtreeError>
     where
-        K: super::btree_node::BtreeKey,
-        V: super::btree_node::BtreeValue,
+        K: crate::index::btree::btree_kvs::BtreeKey + 'static,
+        V: crate::index::btree::btree_kvs::BtreeValue + 'static,
     {
         let storage = Box::new(Self::new(node_size));
-        super::btree_base::Btree::new(storage, root_node_id)
+        let config = crate::index::btree::btree::BtreeConfig::new(node_size, "mem_btree".to_string());
+        crate::index::btree::btree::Btree::new(config, storage, None).await
     }
 }
 
@@ -252,3 +274,4 @@ impl MemBtree {
 ///     handle.await??;
 /// }
 /// ```
+pub(crate) mod examples {}

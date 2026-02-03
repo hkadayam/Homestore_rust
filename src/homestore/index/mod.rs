@@ -19,18 +19,18 @@
 //!
 //! This module provides Copy-On-Write B-tree implementation that works
 //! with the checkpoint system and virtual devices.
+//!
+//! Structure matches C++ implementation:
+//! - btree/ - Main btree code (btree.rs, btree_node.rs, btree_node_mgr.rs)
+//! - btree/detail/ - Split implementation (mutate.rs, query.rs)
+//! - btree/underlying/ - Storage backends (cow_btree, mem)
 
-pub mod btree_node;
-pub mod btree_base;
-pub mod mem_btree;
-pub mod cow_btree;
+pub mod btree;
 pub mod index_manager;
 
 #[cfg(test)]
 mod tests;
 
-pub use btree_node::*;
-pub use btree_base::*;
-pub use mem_btree::*;
-pub use cow_btree::*;
+// Re-export commonly used types
+pub use btree::*;
 pub use index_manager::*;

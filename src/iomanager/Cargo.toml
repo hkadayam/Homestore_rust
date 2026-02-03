@@ -17,7 +17,7 @@ log = "0.4"
 crossbeam = "0.8"
 glommio = { version = "0.8", optional = true }
 tokio = { version = "1.35", features = ["sync","rt","rt-multi-thread","macros","fs","io-util","time"], optional = true }
-aligned-vec = { version = "0.6" }
+aligned_box = { version = "0.3" }
 iomanager_macros = { path = "../iomanager_macros" }
 
 [lib]

@@ -2,29 +2,46 @@ use std::{io, sync::Arc};
 
 use tokio::fs::File as TokioFile;
 
-/// IOBuffer backed by aligned_vec for tokio.
-pub struct IOBuffer(pub aligned_vec::AVec<u8, aligned_vec::RuntimeAlign>);
+/// IOBuffer backed by AlignedBox for tokio.
+pub struct IOBuffer(pub aligned_box::AlignedBox<[u8]>);
 
 impl IOBuffer {
     pub fn new(size: usize) -> Self {
         // Round up size to alignment boundary (4096) to maintain alignment guarantees
         const ALIGNMENT: usize = 4096;
         let aligned_size = ((size + ALIGNMENT - 1) / ALIGNMENT) * ALIGNMENT;
-        
-        let mut v = aligned_vec::AVec::<u8, aligned_vec::RuntimeAlign>::new(ALIGNMENT);
-        v.resize(aligned_size, 0u8);
-        Self(v)
+
+        Self(aligned_box::AlignedBox::slice_from_default(ALIGNMENT, aligned_size)
+            .expect("Failed to allocate aligned buffer"))
     }
+
+    pub fn from_vec(vec: Vec<u8>) -> Self {
+        const ALIGNMENT: usize = 4096;
+        let size = vec.len();
+        let aligned_size = ((size + ALIGNMENT - 1) / ALIGNMENT) * ALIGNMENT;
+
+        let mut buffer = aligned_box::AlignedBox::slice_from_default(ALIGNMENT, aligned_size)
+            .expect("Failed to allocate aligned buffer");
+        buffer[..size].copy_from_slice(&vec);
+        Self(buffer)
+    }
+
     pub fn len(&self) -> usize { self.0.len() }
     pub fn as_slice(&self) -> &[u8] { &self.0 }
     pub fn as_mut_slice(&mut self) -> &mut [u8] { &mut self.0 }
-    pub fn alignment(&self) -> usize { self.0.alignment() }
+    pub fn alignment(&self) -> usize { 4096 }
     pub fn resize(&mut self, new_len: usize) {
         if new_len != self.len() {
             // Round up to alignment boundary to maintain alignment guarantees
             const ALIGNMENT: usize = 4096;
             let aligned_size = ((new_len + ALIGNMENT - 1) / ALIGNMENT) * ALIGNMENT;
-            self.0.resize(aligned_size, 0u8);
+
+            // AlignedBox doesn't have resize, so allocate new and copy
+            let mut new_box = aligned_box::AlignedBox::slice_from_default(ALIGNMENT, aligned_size)
+                .expect("Failed to allocate aligned buffer");
+            let to_copy = std::cmp::min(self.len(), aligned_size);
+            new_box[..to_copy].copy_from_slice(&self.0[..to_copy]);
+            self.0 = new_box;
         }
     }
 }
